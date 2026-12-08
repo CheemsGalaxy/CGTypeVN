@@ -1,0 +1,13 @@
+/target
+*.pdb
+*.log
+.cgtypevn-reopen-settings
+.antigravity/
+.gemini/
+.cursor/
+.claude/
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store

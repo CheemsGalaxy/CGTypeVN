@@ -1,0 +1,20 @@
+[package]
+name = "cgtypevn-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vi-engine.workspace = true
+win-hook.workspace = true
+app-config.workspace = true
+slint.workspace = true
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+slint-build.workspace = true

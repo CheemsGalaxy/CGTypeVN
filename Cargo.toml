@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/vi-engine",
+    "crates/win-hook",
+    "crates/app-config",
+    "app",
+    "settings-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/CheemsGalaxy/CGTypeVN"
+
+[workspace.dependencies]
+vi-engine = { path = "crates/vi-engine" }
+win-hook = { path = "crates/win-hook" }
+app-config = { path = "crates/app-config" }
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+slint = { version = "1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    "software-renderer-path",
+    "software-renderer-systemfonts",
+    "accessibility",
+] }
+slint-build = "1.19.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
