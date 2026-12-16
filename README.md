@@ -1,6 +1,6 @@
 # CGTypeVN
 
-[English](#english) | [Tiếng Việt](#tiếng-việt)
+[English](#english) | [Tiếng Việt](#tiếng-việt) | [Donate / Ủng hộ](#donate)
 
 ## English
 
@@ -101,3 +101,15 @@ Hai tệp xuất ra nằm tại `target\release\cgtypevn.exe` và `target\releas
 ```powershell
 .\scripts\build-installer.ps1
 ```
+
+<a name="donate"></a>
+
+<div align="center">
+
+### ☕ Support This Project - Ủng hộ dự án 💌 - Donate:
+
+[![Donate MoMo](https://img.shields.io/badge/Donate-MoMo-pink?style=for-the-badge&logo=momo&logoColor=white)](https://me.momo.vn/chimchimkl28)
+
+<img src="https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=https://me.momo.vn/chimchimkl28" alt="MoMo QR Code" width="180"/>
+
+</div>
