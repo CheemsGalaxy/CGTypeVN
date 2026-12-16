@@ -412,7 +412,9 @@ pub fn transform_rtf(raw: &str, convert: fn(&str) -> String) -> String {
             continue;
         }
         if skip_depth.is_some() {
-            let ch = raw[i..].chars().next().unwrap_or(' ');
+            let Some(ch) = raw.get(i..).and_then(|s| s.chars().next()) else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
             continue;
@@ -420,21 +422,25 @@ pub fn transform_rtf(raw: &str, convert: fn(&str) -> String) -> String {
 
         if b == b'\\' && i + 1 < bytes.len() {
             let next = bytes[i + 1];
-            if next == b'\'' && i + 3 < bytes.len() {
-                if let Ok(hex_byte) = u8::from_str_radix(&raw[i + 2..i + 4], 16) {
-                    text_run.push(char::from(hex_byte));
-                    i += 4;
-                    continue;
-                }
+            if next == b'\''
+                && i + 3 < bytes.len()
+                && bytes[i + 2].is_ascii_hexdigit()
+                && bytes[i + 3].is_ascii_hexdigit()
+                && let Some(hex_slice) = raw.get(i + 2..i + 4)
+                && let Ok(hex_byte) = u8::from_str_radix(hex_slice, 16)
+            {
+                text_run.push(char::from(hex_byte));
+                i += 4;
+                continue;
             }
-            if next == b'u' {
-                if let Some((code_unit, consumed)) = parse_rtf_unicode_escape(&raw[i..]) {
-                    if let Some(ch) = char::from_u32(code_unit as u32) {
-                        text_run.push(ch);
-                        i += consumed;
-                        continue;
-                    }
-                }
+            if next == b'u'
+                && let Some(slice) = raw.get(i..)
+                && let Some((code_unit, consumed)) = parse_rtf_unicode_escape(slice)
+                && let Some(ch) = char::from_u32(code_unit as u32)
+            {
+                text_run.push(ch);
+                i += consumed;
+                continue;
             }
             flush_run(&mut text_run, &mut out);
             let start = i;
@@ -452,10 +458,13 @@ pub fn transform_rtf(raw: &str, convert: fn(&str) -> String) -> String {
                 if i < bytes.len() && bytes[i] == b' ' {
                     i += 1;
                 }
-            } else if i < bytes.len() {
-                i += 1;
+            } else if let Some(ch) = raw.get(i..).and_then(|s| s.chars().next()) {
+                // nhảy đủ độ dài utf-8 để không cắt ngang ký tự đa byte ngay sau dấu backslash
+                i += ch.len_utf8();
             }
-            out.push_str(&raw[start..i]);
+            if let Some(ctrl) = raw.get(start..i) {
+                out.push_str(ctrl);
+            }
             continue;
         }
 
@@ -466,7 +475,9 @@ pub fn transform_rtf(raw: &str, convert: fn(&str) -> String) -> String {
             continue;
         }
 
-        let ch = raw[i..].chars().next().unwrap_or(' ');
+        let Some(ch) = raw.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         text_run.push(ch);
         i += ch.len_utf8();
     }
@@ -653,5 +664,19 @@ mod tests {
         assert!(out.contains("{\\*\\fldinst HYPERLINK \"https://example.com\"}"));
         assert!(out.contains("\\u7871?"));
         assert!(out.contains("\\u7879?"));
+    }
+
+    #[test]
+    fn rtf_malformed_utf8_escapes_never_panic() {
+        let samples = [
+            "{\\rtf1 \\'ế \\ế \\u-1? \\'zz \\}",
+            "{\\rtf1 \\'d5\\",
+            "{\\rtf1 \\tiếng\\'việt \\u",
+            "{\\*\\fldinst Tiếng Việt} \\ế \\'\\0",
+        ];
+        for sample in samples {
+            let out = transform_rtf(sample, convert_legacy_vietnamese_to_unicode);
+            assert!(!out.is_empty());
+        }
     }
 }

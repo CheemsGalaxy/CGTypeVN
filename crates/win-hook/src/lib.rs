@@ -1,5 +1,6 @@
 pub mod channel;
 pub mod clipboard_inject;
+pub mod game_mode;
 pub mod injector;
 pub mod keyboard;
 pub mod mouse;
@@ -9,6 +10,7 @@ pub mod window;
 pub mod worker;
 
 pub use channel::{EventReceiver, EventSender, HookControl, HookEvent};
+pub use game_mode::{ActiveGameKeys, GameChatState, GameKeyDecision, GameProfile, MAX_GAME_KEYS};
 pub use state::{
     CGTYPE_SYNTHETIC_TAG, DEFAULT_CLIPBOARD_RESTORE_DELAY_MS, FOCUS_FLAG_CLIPBOARD_FALLBACK,
     FOCUS_FLAG_OMNIBOX, FOCUS_FLAG_PACED_INJECTION, FOCUS_FLAG_UIA_READY, MAGIC_EXTRA_INFO,
@@ -16,7 +18,8 @@ pub use state::{
 };
 pub use uia::{ContextPolicy, FocusRule, UiaMonitorHandle, is_omnibox_element, wildcard_match_ci};
 pub use worker::{
-    HookHandle, LocalHookGuard, MacroExpander, reset_current_thread_engine, spawn_hook_thread,
+    HookHandle, LocalHookGuard, MacroExpander, notify_manual_toggle_on_current_thread,
+    reset_current_thread_engine, spawn_hook_thread, sync_game_mode_on_current_thread,
 };
 
 #[cfg(test)]
@@ -293,7 +296,9 @@ mod tests {
     fn uia_context_policy_handles_password_omnibox_title_and_paced_apps() {
         let policy = ContextPolicy {
             paced_apps: vec![Box::from("notepad.exe"), Box::from("code.exe")].into_boxed_slice(),
+            clipboard_fallback_enabled: true,
             clipboard_fallback_apps: vec![Box::from("GenshinImpact.exe")].into_boxed_slice(),
+            game_profiles: Box::default(),
             rules: vec![
                 FocusRule {
                     exe: Box::from("chrome.exe"),
@@ -465,5 +470,185 @@ mod tests {
         handle.shutdown();
         assert_eq!(shared.hook_thread_id(), 0);
         assert_eq!(rx.try_recv().ok(), Some(HookEvent::HookStopped));
+    }
+
+    #[test]
+    fn game_chat_state_machine_handles_shared_enter_and_ignores_repeat_and_keyup() {
+        let mut profile =
+            GameProfile::default_for_exe("League of Legends", "League of Legends.exe");
+        profile.activate_keys = vec![
+            ToggleHotkey {
+                modifiers: 0,
+                virtual_key: VK_RETURN,
+            },
+            ToggleHotkey {
+                modifiers: ToggleHotkey::MOD_SHIFT,
+                virtual_key: VK_RETURN,
+            },
+        ]
+        .into_boxed_slice();
+        profile.deactivate_keys = vec![
+            ToggleHotkey {
+                modifiers: 0,
+                virtual_key: VK_RETURN,
+            },
+            ToggleHotkey {
+                modifiers: 0,
+                virtual_key: VK_ESCAPE,
+            },
+        ]
+        .into_boxed_slice();
+
+        let mut chat = GameChatState::default();
+        let keys = ActiveGameKeys::from_profile(&profile, 1);
+
+        // vào game khi đang bật tiếng việt: ép tắt về tiếng anh và nhớ trạng thái cũ
+        assert_eq!(chat.sync_focus(keys, true), Some(false));
+        assert!(!chat.is_chatting);
+
+        // bấm enter lần 1 (keydown) -> mở chat bật tiếng việt
+        assert_eq!(
+            chat.handle_key(VK_RETURN, 0, true),
+            GameKeyDecision::StartChat
+        );
+        assert!(chat.is_chatting);
+
+        // giữ phím enter (repeat keydown) và nhả phím enter (keyup) không được đảo ngược lại
+        assert_eq!(
+            chat.handle_key(VK_RETURN, 0, true),
+            GameKeyDecision::NoChange
+        );
+        assert_eq!(
+            chat.handle_key(VK_RETURN, 0, false),
+            GameKeyDecision::NoChange
+        );
+        assert!(chat.is_chatting);
+
+        // bấm enter lần 2 -> gửi tin nhắn và tắt về tiếng anh
+        assert_eq!(
+            chat.handle_key(VK_RETURN, 0, true),
+            GameKeyDecision::StopChat
+        );
+        assert!(!chat.is_chatting);
+        assert_eq!(
+            chat.handle_key(VK_RETURN, 0, false),
+            GameKeyDecision::NoChange
+        );
+
+        // bấm shift+enter -> mở chat tổng và bấm esc -> hủy chat
+        assert_eq!(
+            chat.handle_key(VK_RETURN, ToggleHotkey::MOD_SHIFT, true),
+            GameKeyDecision::StartChat
+        );
+        assert_eq!(
+            chat.handle_key(VK_RETURN, ToggleHotkey::MOD_SHIFT, false),
+            GameKeyDecision::NoChange
+        );
+        assert_eq!(
+            chat.handle_key(VK_ESCAPE, 0, true),
+            GameKeyDecision::StopChat
+        );
+        assert!(!chat.is_chatting);
+
+        // alt-tab ra ứng dụng khác -> khôi phục lại trạng thái tiếng việt ban đầu
+        let leave = ActiveGameKeys {
+            generation: 2,
+            ..ActiveGameKeys::default()
+        };
+        assert_eq!(chat.sync_focus(leave, false), Some(true));
+        assert!(!chat.is_chatting);
+    }
+
+    #[test]
+    fn game_profile_matching_supports_filename_and_full_path_case_insensitively() {
+        let by_name = GameProfile::default_for_exe("Genshin", "GenshinImpact.exe");
+        assert!(by_name.matches_process(
+            "d:\\games\\genshin impact\\genshinimpact.exe",
+            "genshinimpact.exe"
+        ));
+        assert!(!by_name.matches_process("c:\\windows\\notepad.exe", "notepad.exe"));
+
+        let by_path = GameProfile::default_for_exe("LoL", "C:\\Riot Games\\League\\Game.exe");
+        assert!(by_path.matches_process("c:\\riot games\\league\\game.exe", "game.exe"));
+        assert!(!by_path.matches_process("d:\\other\\game.exe", "game.exe"));
+
+        let mut disabled = GameProfile::default_for_exe("Disabled", "game.exe");
+        disabled.enabled = false;
+        assert!(!disabled.matches_process("c:\\game.exe", "game.exe"));
+
+        // khớp game profile đang bật thì không bị rule allow=false ép bypass
+        let policy = ContextPolicy {
+            paced_apps: Box::default(),
+            clipboard_fallback_enabled: true,
+            clipboard_fallback_apps: vec![Box::from("GenshinImpact.exe")].into_boxed_slice(),
+            game_profiles: vec![by_name].into_boxed_slice(),
+            rules: vec![FocusRule {
+                exe: Box::from("genshinimpact.exe"),
+                title: Box::from("*"),
+                control_type: Box::from("*"),
+                allow: false,
+            }]
+            .into_boxed_slice(),
+        };
+        let (bypass, flags) = policy.evaluate_with_path(
+            false,
+            "d:\\games\\genshinimpact.exe",
+            "genshinimpact.exe",
+            "Genshin Impact",
+            "Pane",
+            false,
+        );
+        assert!(!bypass);
+        assert_ne!(flags & FOCUS_FLAG_CLIPBOARD_FALLBACK, 0);
+
+        let mut disabled_cb_policy = policy.clone();
+        disabled_cb_policy.clipboard_fallback_enabled = false;
+        let (_, disabled_flags) = disabled_cb_policy.evaluate_with_path(
+            false,
+            "d:\\games\\genshinimpact.exe",
+            "genshinimpact.exe",
+            "Genshin Impact",
+            "Pane",
+            false,
+        );
+        assert_eq!(disabled_flags & FOCUS_FLAG_CLIPBOARD_FALLBACK, 0);
+
+        let (pw_bypass, _) = policy.evaluate_with_path(
+            true,
+            "d:\\games\\genshinimpact.exe",
+            "genshinimpact.exe",
+            "Genshin Impact",
+            "Edit",
+            false,
+        );
+        assert!(pw_bypass);
+    }
+
+    #[test]
+    fn shared_state_toggle_and_active_game_stress_ten_thousand_times() {
+        let shared = SharedState::new(EngineConfig::default(), ToggleHotkey::ctrl_shift());
+        let initial = shared.is_enabled();
+        let mut last_gen = 0u32;
+
+        for step in 1..=10_000u32 {
+            let next = shared.toggle_enabled();
+            assert_eq!(next, if step % 2 == 1 { !initial } else { initial });
+            let active = ActiveGameKeys {
+                generation: 0,
+                active: step % 2 == 0,
+                activate: [ToggleHotkey::default(); MAX_GAME_KEYS],
+                activate_len: 1,
+                deactivate: [ToggleHotkey::default(); MAX_GAME_KEYS],
+                deactivate_len: 1,
+            };
+            let new_gen = shared.update_active_game(active);
+            assert!(new_gen > last_gen);
+            last_gen = new_gen;
+            let loaded = shared.load_active_game().unwrap();
+            assert_eq!(loaded.generation, new_gen);
+        }
+
+        assert_eq!(shared.is_enabled(), initial);
+        assert_eq!(shared.game_focus_generation(), 10_000);
     }
 }

@@ -12,7 +12,7 @@ The background daemon (`cgtypevn.exe`) uses Win32 APIs directly (`WH_KEYBOARD_LL
 - Raw keystroke restore via `Esc`, repeat-key tone undo, and `Right Alt` hold-to-bypass.
 - Text expansion (`macros.json` or `[macros]` in `config.toml`) with `{{date}}`, `{{time}}`, and `{{clipboard}}` variables.
 - UI Automation context tracking: auto-disables in password fields, handles browser omnibox autocomplete cleanly, and supports per-app/title rules.
-- Per-app clipboard paste fallback (`clipboard_fallback_apps`) with multi-format backup/restore for legacy ANSI or Unity games.
+- Per-app clipboard paste fallback (`clipboard_fallback_enabled`, `clipboard_fallback_apps`) with multi-format backup/restore for legacy ANSI or Unity games.
 - Rich-text preserving clipboard converter (`Ctrl + Shift + F6`) for TCVN3/VNI-Windows to Unicode.
 - Customizable toggle hotkey and optional Administrator elevation (with Task Scheduler autostart support).
 
@@ -20,7 +20,7 @@ The background daemon (`cgtypevn.exe`) uses Win32 APIs directly (`WH_KEYBOARD_LL
 
 All config files live next to `cgtypevn.exe` for portable use:
 
-- `config.toml` — engine options, hotkey, `hold_bypass_vk`, `paced_apps`, `clipboard_fallback_apps`, `clipboard_restore_delay_ms`, `[[exclusions]]` rules, and `[macros]`.
+- `config.toml` — engine options, hotkey, `hold_bypass_vk`, `paced_apps`, `clipboard_fallback_enabled`, `clipboard_fallback_apps`, `clipboard_restore_delay_ms`, `[[exclusions]]` rules, and `[macros]`.
 - `whitelist.txt` — one lowercase word per line that should never be transformed.
 - `macros.json` — optional JSON map of shortcut triggers to expansions.
 

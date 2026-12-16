@@ -1,4 +1,5 @@
 use core::ptr;
+use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -64,7 +65,43 @@ pub fn is_auto_start_enabled() -> bool {
     is_registry_autostart_enabled() || is_scheduled_task_enabled()
 }
 
+pub fn ensure_autostart_silent(as_admin: bool, target_exe: Option<&Path>) {
+    if !is_auto_start_enabled() {
+        return;
+    }
+    let expected_exe = match target_exe {
+        Some(path) => path.to_path_buf(),
+        None => match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(_) => return,
+        },
+    };
+    let exe_str = expected_exe.display().to_string();
+
+    let needs_update = if as_admin {
+        let legacy_reg = is_registry_autostart_enabled();
+        let xml = read_scheduled_task_xml().unwrap_or_default();
+        legacy_reg
+            || !xml.contains("<Arguments>--silent</Arguments>")
+            || !xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>")
+            || xml.contains("<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>")
+            || !xml.contains(&exe_str)
+    } else {
+        let expected_cmd = format!("\"{exe_str}\" --silent");
+        is_scheduled_task_enabled()
+            || read_registry_autostart_value().as_deref() != Some(&expected_cmd)
+    };
+
+    if needs_update {
+        let _ = set_auto_start(true, as_admin, Some(&expected_exe));
+    }
+}
+
 pub fn is_registry_autostart_enabled() -> bool {
+    read_registry_autostart_value().is_some()
+}
+
+fn read_registry_autostart_value() -> Option<String> {
     let subkey = to_wide_null(RUN_KEY_PATH);
     let value_name = to_wide_null(APP_VALUE_NAME);
     let mut hkey: HKEY = ptr::null_mut();
@@ -79,21 +116,65 @@ pub fn is_registry_autostart_enabled() -> bool {
         )
     };
     if status != 0 {
-        return false;
+        return None;
     }
 
-    let exists = unsafe {
+    let mut byte_len = 0u32;
+    let query_len = unsafe {
         RegQueryValueExW(
             hkey,
             value_name.as_ptr(),
             ptr::null_mut(),
             ptr::null_mut(),
             ptr::null_mut(),
-            ptr::null_mut(),
+            &mut byte_len,
         )
-    } == 0;
+    };
+    if query_len != 0 || byte_len == 0 || byte_len > 4096 {
+        unsafe { RegCloseKey(hkey) };
+        return (query_len == 0).then(String::new);
+    }
+
+    let unit_count = (byte_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; unit_count];
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            buf.as_mut_ptr() as *mut u8,
+            &mut byte_len,
+        )
+    };
     unsafe { RegCloseKey(hkey) };
-    exists
+    if status != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+fn read_scheduled_task_xml() -> Option<String> {
+    let out = Command::new("schtasks")
+        .args(["/Query", "/TN", TASK_NAME, "/XML"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = &out.stdout;
+    // schtasks có thể xuất utf-16le hoặc acp tùy thiết lập console
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let (pairs, _) = raw[2..].as_chunks::<2>();
+        let units: Vec<u16> = pairs
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    Some(String::from_utf8_lossy(raw).into_owned())
 }
 
 fn is_scheduled_task_enabled() -> bool {
@@ -150,7 +231,7 @@ fn set_registry_autostart(exe: &Path) -> Result<(), String> {
         return Err(format!("không mở được registry run key: {status}"));
     }
 
-    let quoted = format!("\"{}\"", exe.display());
+    let quoted = format!("\"{}\" --silent", exe.display());
     let wide_val = to_wide_null(&quoted);
     let status = unsafe {
         RegSetValueExW(
@@ -196,20 +277,83 @@ fn delete_registry_autostart() -> Result<(), String> {
     Ok(())
 }
 
-fn create_scheduled_task(exe: &Path) -> Result<(), String> {
-    let tr = format!("\"{}\"", exe.display());
-    let out = Command::new("schtasks")
-        .args([
-            "/Create", "/TN", TASK_NAME, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|err| format!("không gọi được schtasks: {err}"))?;
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
 
+pub(crate) fn build_scheduled_task_xml(exe: &Path) -> String {
+    let cmd = xml_escape(&exe.display().to_string());
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n",
+            "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n",
+            "  <Principals>\r\n",
+            "    <Principal id=\"Author\">\r\n",
+            "      <LogonType>InteractiveToken</LogonType>\r\n",
+            "      <RunLevel>HighestAvailable</RunLevel>\r\n",
+            "    </Principal>\r\n",
+            "  </Principals>\r\n",
+            "  <Settings>\r\n",
+            "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n",
+            "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n",
+            "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n",
+            "    <AllowHardTerminate>false</AllowHardTerminate>\r\n",
+            "    <StartWhenAvailable>true</StartWhenAvailable>\r\n",
+            "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n",
+            "    <Enabled>true</Enabled>\r\n",
+            "  </Settings>\r\n",
+            "  <Triggers>\r\n",
+            "    <LogonTrigger>\r\n",
+            "      <Enabled>true</Enabled>\r\n",
+            "    </LogonTrigger>\r\n",
+            "  </Triggers>\r\n",
+            "  <Actions Context=\"Author\">\r\n",
+            "    <Exec>\r\n",
+            "      <Command>\"{}\"</Command>\r\n",
+            "      <Arguments>--silent</Arguments>\r\n",
+            "    </Exec>\r\n",
+            "  </Actions>\r\n",
+            "</Task>\r\n"
+        ),
+        cmd
+    )
+}
+
+fn create_scheduled_task(exe: &Path) -> Result<(), String> {
+    let xml = build_scheduled_task_xml(exe);
+    let mut utf16 = Vec::with_capacity(xml.len() + 2);
+    utf16.push(0xFEFFu16);
+    utf16.extend(xml.encode_utf16());
+    let bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
+
+    let xml_path = std::env::temp_dir().join(format!("cgtypevn-task-{}.xml", std::process::id()));
+    fs::write(&xml_path, &bytes)
+        .map_err(|err| format!("không ghi được file xml task scheduler: {err}"))?;
+
+    let xml_arg = xml_path.display().to_string();
+    let out = Command::new("schtasks")
+        .args(["/Create", "/TN", TASK_NAME, "/XML", &xml_arg, "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = fs::remove_file(&xml_path);
+
+    let out = out.map_err(|err| format!("không gọi được schtasks: {err}"))?;
     if out.status.success() {
         Ok(())
     } else {
-        Err("không tạo được scheduled task quyền cao nhất".to_string())
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(format!("không tạo được scheduled task: {}", stderr.trim()))
     }
 }
 
@@ -219,4 +363,21 @@ fn delete_scheduled_task() -> Result<(), String> {
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn scheduled_task_xml_uses_silent_flag_and_no_timeout() {
+        let path = PathBuf::from("C:\\Apps\\CG & Type\\cgtypevn.exe");
+        let xml = build_scheduled_task_xml(&path);
+        assert!(xml.contains("<Arguments>--silent</Arguments>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("C:\\Apps\\CG &amp; Type\\cgtypevn.exe"));
+    }
 }

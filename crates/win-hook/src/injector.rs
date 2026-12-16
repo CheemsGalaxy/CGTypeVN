@@ -55,22 +55,29 @@ struct PacedJob {
     text: [char; 256],
     text_len: u16,
     browser_safe: bool,
+    release_mods: bool,
 }
 
 static PACED_SENDER: OnceLock<SyncSender<PacedJob>> = OnceLock::new();
 
 fn paced_sender() -> &'static SyncSender<PacedJob> {
     PACED_SENDER.get_or_init(|| {
-        let (tx, rx) = sync_channel::<PacedJob>(16);
+        let (tx, rx) = sync_channel::<PacedJob>(64);
         let _ = thread::Builder::new()
             .name("cgtype-paced-sender".to_string())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
                     // tách nhịp xóa và nhịp gõ unicode 2ms để notepad win11 / vs code / webview2 kịp đồng bộ tsf
-                    let _ = send_replacement(job.backspaces, &[], job.browser_safe);
+                    let _ = send_replacement_with_mods(
+                        job.backspaces,
+                        &[],
+                        job.browser_safe,
+                        job.release_mods,
+                    );
                     thread::sleep(Duration::from_millis(PACED_STEP_DELAY_MS));
                     let len = (job.text_len as usize).min(job.text.len());
-                    let _ = send_replacement(0, &job.text[..len], false);
+                    let _ =
+                        send_replacement_with_mods(0, &job.text[..len], false, job.release_mods);
                 }
             });
         tx
@@ -174,7 +181,7 @@ pub fn send_replacement_with_mode(
     browser_safe_mode: bool,
     paced: bool,
 ) -> u32 {
-    send_replacement_with_options(backspaces, text, browser_safe_mode, paced, false, 25)
+    send_replacement_with_options(backspaces, text, browser_safe_mode, paced, false, 25, true)
 }
 
 pub fn send_replacement_with_options(
@@ -184,6 +191,7 @@ pub fn send_replacement_with_options(
     paced: bool,
     clipboard_fallback: bool,
     clipboard_restore_delay_ms: u32,
+    release_held_mods: bool,
 ) -> u32 {
     if clipboard_fallback {
         return crate::clipboard_inject::send_clipboard_replacement(
@@ -202,18 +210,32 @@ pub fn send_replacement_with_options(
             text: buf,
             text_len: len as u16,
             browser_safe: browser_safe_mode,
+            release_mods: release_held_mods,
         };
         if paced_sender().try_send(job).is_ok() {
             return (backspaces as u32 + len as u32) * 2;
         }
     }
-    send_replacement(backspaces, text, browser_safe_mode)
+    send_replacement_with_mods(backspaces, text, browser_safe_mode, release_held_mods)
+}
+
+pub fn send_replacement(backspaces: u8, text: &[char], browser_safe_mode: bool) -> u32 {
+    send_replacement_with_mods(backspaces, text, browser_safe_mode, true)
 }
 
 // gom toàn bộ backspace và chuỗi utf16 vào một lần gọi sendinput để tránh đứt gãy sự kiện
-pub fn send_replacement(backspaces: u8, text: &[char], browser_safe_mode: bool) -> u32 {
+pub fn send_replacement_with_mods(
+    backspaces: u8,
+    text: &[char],
+    browser_safe_mode: bool,
+    release_held_mods: bool,
+) -> u32 {
     let mut held = [0u16; 6];
-    let held_len = snapshot_held_modifiers(&mut held);
+    let held_len = if release_held_mods {
+        snapshot_held_modifiers(&mut held)
+    } else {
+        0
+    };
 
     let mut inputs: [INPUT; MAX_INPUT_EVENTS] = unsafe { zeroed() };
     let count = build_replacement_inputs_with_mods(

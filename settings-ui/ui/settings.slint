@@ -1,3 +1,11 @@
+import { ScrollView } from "std-widgets.slint";
+
+export struct GameProfileItem {
+    name: string,
+    executable: string,
+    enabled: bool,
+}
+
 component ToggleSwitch inherits Rectangle {
     in-out property <bool> checked: false;
     callback toggled(bool);
@@ -200,12 +208,97 @@ component SettingTile inherits Rectangle {
     }
 }
 
+component DarkTextInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    callback edited(string);
+
+    height: 32px;
+    border-radius: 6px;
+    background: #2d313a;
+    border-width: 1px;
+    border-color: input-el.has-focus ? #38bdf8 : #3d424f;
+
+    animate border-color { duration: 100ms; }
+
+    if root.text == "" && root.placeholder != "" : Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        color: #6b7280;
+        font-size: 13px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    input-el := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text <=> root.text;
+        color: #eef1f6;
+        font-size: 13px;
+        vertical-alignment: center;
+        single-line: true;
+        edited => {
+            root.edited(self.text);
+        }
+    }
+}
+
+component KeyChip inherits Rectangle {
+    in property <string> label;
+    callback remove-clicked();
+
+    height: 26px;
+    border-radius: 5px;
+    background: #2d313a;
+    border-width: 1px;
+    border-color: #3f4552;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 6px;
+        spacing: 6px;
+
+        Text {
+            text: root.label;
+            color: #eef1f6;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: rm-area.has-hover ? #ef4444 : transparent;
+
+            Text {
+                text: "×";
+                color: rm-area.has-hover ? #ffffff : #9ca3af;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            rm-area := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.remove-clicked(); }
+            }
+        }
+    }
+}
+
 export component SettingsWindow inherits Window {
     title: "CGTypeVN — Cài đặt";
     background: #1b1d21;
     width: 640px;
-    height: 504px;
+    height: 576px;
 
+    in-out property <int> active-tab: 0;
     in-out property <bool> vi-enabled: true;
     in-out property <int> input-method-index: 0;
     in-out property <int> charset-index: 0;
@@ -219,44 +312,155 @@ export component SettingsWindow inherits Window {
     in-out property <bool> auto-start: false;
     in-out property <bool> run-as-admin: false;
 
+    in-out property <bool> clipboard-fallback-enabled: true;
+    in-out property <string> clipboard-fallback-apps-text: "GenshinImpact.exe";
+    in-out property <[GameProfileItem]> game-profiles: [];
+    in-out property <int> selected-game-index: -1;
+    in-out property <bool> selected-game-enabled: false;
+    in-out property <string> selected-game-name: "";
+    in-out property <string> selected-game-exe: "";
+    in-out property <[string]> selected-activate-keys: [];
+    in-out property <[string]> selected-deactivate-keys: [];
+    in-out property <int> game-key-recording-mode: 0;
+    in-out property <string> game-key-recording-hint: "+ Gán phím";
+    in-out property <bool> picking-window: false;
+
     callback config-changed();
     callback toggle-hotkey-recording();
     callback reset-hotkey();
     callback clear-hotkey();
     callback auto-start-toggled(bool);
     callback run-as-admin-toggled(bool);
+    callback clipboard-fallback-changed(bool, string);
+    callback select-game-profile(int);
+    callback add-game-profile();
+    callback remove-game-profile(int);
+    callback game-profile-edited(string, string, bool);
+    callback browse-game-exe();
+    callback pick-active-window();
+    callback toggle-game-key-recording(bool);
+    callback remove-game-key(bool, int);
     callback close-requested();
 
     VerticalLayout {
         padding-left: 20px;
         padding-right: 20px;
-        padding-top: 14px;
+        padding-top: 12px;
         padding-bottom: 14px;
         spacing: 10px;
 
-        Text {
-            text: "Cấu hình bộ gõ";
-            color: #f3f4f6;
-            font-size: 14px;
-            font-weight: 600;
+        Rectangle {
+            height: 36px;
+            background: #25282e;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: #343842;
+
+            HorizontalLayout {
+                padding: 3px;
+                spacing: 4px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 6px;
+                    background: root.active-tab == 0
+                        ? #333844
+                        : (tab0-area.has-hover ? #2b2f38 : transparent);
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 6px;
+
+                        Rectangle {
+                            width: 6px;
+                            height: 6px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 3px;
+                            background: root.active-tab == 0 ? #38bdf8 : transparent;
+                        }
+
+                        Text {
+                            text: "Cài đặt chung";
+                            color: root.active-tab == 0 ? #f8fafc : #9ca3af;
+                            font-size: 13px;
+                            font-weight: root.active-tab == 0 ? 600 : 400;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    tab0-area := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.active-tab = 0; }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 6px;
+                    background: root.active-tab == 1
+                        ? #333844
+                        : (tab1-area.has-hover ? #2b2f38 : transparent);
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 6px;
+
+                        Rectangle {
+                            width: 6px;
+                            height: 6px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 3px;
+                            background: root.active-tab == 1 ? #38bdf8 : transparent;
+                        }
+
+                        Text {
+                            text: "Game Mode";
+                            color: root.active-tab == 1 ? #f8fafc : #9ca3af;
+                            font-size: 13px;
+                            font-weight: root.active-tab == 1 ? 600 : 400;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    tab1-area := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.active-tab = 1; }
+                    }
+                }
+            }
         }
 
+        if root.active-tab == 0 : VerticalLayout {
+            vertical-stretch: 1;
+            alignment: start;
+            spacing: 10px;
+
+            Text {
+                text: "Cấu hình bộ gõ";
+                color: #f3f4f6;
+                font-size: 14px;
+                font-weight: 600;
+            }
+
         Rectangle {
+            vertical-stretch: 0;
             background: #25282e;
             border-radius: 8px;
             border-width: 1px;
             border-color: #343842;
 
             VerticalLayout {
-                padding: 14px;
-                spacing: 12px;
+                alignment: start;
+                padding: 12px;
+                spacing: 10px;
 
                 HorizontalLayout {
                     spacing: 16px;
 
                     VerticalLayout {
                         horizontal-stretch: 1;
-                        spacing: 6px;
+                        alignment: start;
+                        spacing: 4px;
 
                         Text {
                             text: "Kiểu gõ:";
@@ -297,7 +501,8 @@ export component SettingsWindow inherits Window {
 
                     VerticalLayout {
                         horizontal-stretch: 1;
-                        spacing: 6px;
+                        alignment: start;
+                        spacing: 4px;
 
                         Text {
                             text: "Bảng mã:";
@@ -343,7 +548,8 @@ export component SettingsWindow inherits Window {
                 }
 
                 VerticalLayout {
-                    spacing: 6px;
+                    alignment: start;
+                    spacing: 4px;
 
                     Text {
                         text: "Phím chuyển:";
@@ -524,7 +730,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 SettingTile {
-                    label: "Cho phép bỏ dấu tự do";
+                    label: "Cho phép đặt dấu tự do";
                     checked <=> root.free-tone;
                     toggled => { root.config-changed(); }
 
@@ -605,7 +811,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 SettingTile {
-                    label: "Khởi động cùng Windows";
+                    label: "Khởi động ẩn cùng Windows";
                     checked <=> root.auto-start;
                     toggled(val) => { root.auto-start-toggled(val); }
 
@@ -642,6 +848,485 @@ export component SettingsWindow inherits Window {
                     }
                 }
             }
+        }
+        }
+
+        if root.active-tab == 1 : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 8px;
+
+            Rectangle {
+                vertical-stretch: 0;
+                background: #25282e;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #343842;
+
+                VerticalLayout {
+                    alignment: start;
+                    padding: 10px;
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+
+                        Text {
+                            text: "Chế độ Clipboard cho Game (sửa lỗi ? trong Unity/ANSI)";
+                            color: #e5e7eb;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+
+                        Rectangle {
+                            width: 40px;
+                            height: 22px;
+                            y: (parent.height - self.height) / 2;
+
+                            ToggleSwitch {
+                                checked <=> root.clipboard-fallback-enabled;
+                                toggled(val) => {
+                                    root.clipboard-fallback-changed(val, root.clipboard-fallback-apps-text);
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: "Game .exe:";
+                            color: #b8bec9;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+
+                        DarkTextInput {
+                            horizontal-stretch: 1;
+                            text <=> root.clipboard-fallback-apps-text;
+                            placeholder: "GenshinImpact.exe, ...";
+                            edited(val) => {
+                                root.clipboard-fallback-changed(root.clipboard-fallback-enabled, val);
+                            }
+                        }
+                    }
+                }
+            }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 12px;
+
+            Rectangle {
+                width: 196px;
+                background: #25282e;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #343842;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        Text {
+                            text: "Danh sách Game";
+                            color: #f3f4f6;
+                            font-size: 13px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+
+                        Rectangle {
+                            width: 62px;
+                            height: 26px;
+                            border-radius: 5px;
+                            background: add-game-area.pressed
+                                ? #0284c7
+                                : (add-game-area.has-hover ? #0ea5e9 : #0369a1);
+
+                            Text {
+                                text: "+ Thêm";
+                                color: #f8fafc;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            add-game-area := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.add-game-profile(); }
+                            }
+                        }
+                    }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            alignment: start;
+
+                            for item[idx] in root.game-profiles : Rectangle {
+                                height: 46px;
+                                border-radius: 6px;
+                                background: idx == root.selected-game-index
+                                    ? #323846
+                                    : (item-touch.has-hover ? #2b2f38 : #1f2228);
+                                border-width: 1px;
+                                border-color: idx == root.selected-game-index ? #38bdf8 : #343842;
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 8px;
+
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 4px;
+                                        background: item.enabled ? #38bdf8 : #525866;
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+
+                                        Text {
+                                            text: item.name == "" ? "Game chưa đặt tên" : item.name;
+                                            color: #f3f4f6;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+
+                                        Text {
+                                            text: item.executable == "" ? "(chưa chọn .exe)" : item.executable;
+                                            color: #8b92a1;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                item-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-game-profile(idx); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                background: #25282e;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #343842;
+
+                if root.selected-game-index < 0 : VerticalLayout {
+                    alignment: center;
+                    padding: 24px;
+                    spacing: 8px;
+
+                    Text {
+                        text: "Chưa chọn Game Profile";
+                        color: #e5e7eb;
+                        font-size: 14px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+
+                    Text {
+                        text: "Bấm \"+ Thêm\" ở cột trái để cấu hình tự động tắt tiếng Việt khi chơi game và bật lại khi mở khung chat.";
+                        color: #8b92a1;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                if root.selected-game-index >= 0 : VerticalLayout {
+                    alignment: start;
+                    padding: 12px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: "Kích hoạt profile";
+                            color: #e5e7eb;
+                            font-size: 13px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+
+                        Rectangle {
+                            width: 40px;
+                            height: 22px;
+                            y: (parent.height - self.height) / 2;
+
+                            ToggleSwitch {
+                                checked <=> root.selected-game-enabled;
+                                toggled(val) => {
+                                    root.game-profile-edited(root.selected-game-name, root.selected-game-exe, val);
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 56px;
+                            height: 28px;
+                            border-radius: 6px;
+                            background: del-area.pressed
+                                ? #991b1b
+                                : (del-area.has-hover ? #dc2626 : #7f1d1d);
+                            border-width: 1px;
+                            border-color: #ef4444;
+
+                            Text {
+                                text: "Xóa";
+                                color: #fef2f2;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            del-area := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.remove-game-profile(root.selected-game-index); }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        vertical-stretch: 0;
+                        alignment: start;
+                        spacing: 4px;
+
+                        Text {
+                            text: "Tên game:";
+                            color: #b8bec9;
+                            font-size: 12px;
+                        }
+
+                        DarkTextInput {
+                            text <=> root.selected-game-name;
+                            placeholder: "Ví dụ: League of Legends";
+                            edited(val) => {
+                                root.game-profile-edited(val, root.selected-game-exe, root.selected-game-enabled);
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        vertical-stretch: 0;
+                        alignment: start;
+                        spacing: 4px;
+
+                        Text {
+                            text: "File thực thi (.exe) hoặc đường dẫn:";
+                            color: #b8bec9;
+                            font-size: 12px;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+
+                            DarkTextInput {
+                                horizontal-stretch: 1;
+                                text <=> root.selected-game-exe;
+                                placeholder: "GenshinImpact.exe";
+                                edited(val) => {
+                                    root.game-profile-edited(root.selected-game-name, val, root.selected-game-enabled);
+                                }
+                            }
+
+                            Rectangle {
+                                width: 64px;
+                                height: 32px;
+                                border-radius: 6px;
+                                background: browse-area.pressed
+                                    ? #22252b
+                                    : (browse-area.has-hover ? #373c46 : #2d313a);
+                                border-width: 1px;
+                                border-color: #3d424f;
+
+                                Text {
+                                    text: "Duyệt...";
+                                    color: #e5e7eb;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                browse-area := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.browse-game-exe(); }
+                                }
+                            }
+
+                            Rectangle {
+                                width: 102px;
+                                height: 32px;
+                                border-radius: 6px;
+                                background: root.picking-window
+                                    ? #1e293b
+                                    : (pick-area.has-hover ? #373c46 : #2d313a);
+                                border-width: 1px;
+                                border-color: root.picking-window ? #38bdf8 : #3d424f;
+
+                                Text {
+                                    text: root.picking-window ? "Chọn cửa sổ..." : "Bắt cửa sổ";
+                                    color: root.picking-window ? #7dd3fc : #e5e7eb;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                pick-area := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.pick-active-window(); }
+                                }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        vertical-stretch: 0;
+                        alignment: start;
+                        spacing: 4px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                text: "Phím mở chat (Bật Tiếng Việt):";
+                                color: #b8bec9;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            Rectangle {
+                                width: 112px;
+                                height: 26px;
+                                border-radius: 5px;
+                                background: root.game-key-recording-mode == 1
+                                    ? #1e293b
+                                    : (rec-act-area.has-hover ? #373c46 : #2d313a);
+                                border-width: 1px;
+                                border-color: root.game-key-recording-mode == 1 ? #38bdf8 : #3d424f;
+
+                                Text {
+                                    text: root.game-key-recording-mode == 1 ? root.game-key-recording-hint : "+ Gán phím";
+                                    color: root.game-key-recording-mode == 1 ? #7dd3fc : #e5e7eb;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                rec-act-area := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.toggle-game-key-recording(true); }
+                                }
+                            }
+                        }
+
+                        ScrollView {
+                            height: 36px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+
+                                for k[idx] in root.selected-activate-keys : KeyChip {
+                                    label: k;
+                                    remove-clicked => { root.remove-game-key(true, idx); }
+                                }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        vertical-stretch: 0;
+                        alignment: start;
+                        spacing: 4px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                text: "Phím tắt chat (Về Tiếng Anh):";
+                                color: #b8bec9;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            Rectangle {
+                                width: 112px;
+                                height: 26px;
+                                border-radius: 5px;
+                                background: root.game-key-recording-mode == 2
+                                    ? #1e293b
+                                    : (rec-deact-area.has-hover ? #373c46 : #2d313a);
+                                border-width: 1px;
+                                border-color: root.game-key-recording-mode == 2 ? #38bdf8 : #3d424f;
+
+                                Text {
+                                    text: root.game-key-recording-mode == 2 ? root.game-key-recording-hint : "+ Gán phím";
+                                    color: root.game-key-recording-mode == 2 ? #7dd3fc : #e5e7eb;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                rec-deact-area := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.toggle-game-key-recording(false); }
+                                }
+                            }
+                        }
+
+                        ScrollView {
+                            height: 36px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+
+                                for k[idx] in root.selected-deactivate-keys : KeyChip {
+                                    label: k;
+                                    remove-clicked => { root.remove-game-key(false, idx); }
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "Tự động tắt tiếng Việt khi vào game và khôi phục trạng thái trước đó khi Alt-Tab ra ngoài.";
+                        color: #8b92a1;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
         }
 
         HorizontalLayout {

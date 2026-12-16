@@ -58,6 +58,8 @@ impl core::fmt::Display for InlineText {
     }
 }
 
+// giữ inline trên stack thay vì box để hot path gõ phím không cấp phát heap
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
     PassThrough,

@@ -1,0 +1,48 @@
+enabled = true
+input_method = "telex"
+charset = "unicode"
+tone_rule = "modern"
+free_tone_marking = true
+spell_check = true
+restore_on_esc = true
+smart_w = true
+macro_enabled = false
+trigger_on_tab_only = true
+hotkey = "Ctrl + Shift"
+hold_bypass_vk = 165
+auto_start = false
+run_as_admin = false
+clipboard_fallback_enabled = true
+clipboard_restore_delay_ms = 25
+paced_apps = ["notepad.exe", "code.exe", "msedgewebview2.exe", "windowsterminal.exe"]
+clipboard_fallback_apps = ["GenshinImpact.exe"]
+
+[[exclusions]]
+exe = "*"
+title = "*Google Docs*"
+control_type = "*"
+allow = true
+
+[[exclusions]]
+exe = "*"
+title = "*Facebook*"
+control_type = "*"
+allow = true
+
+[[exclusions]]
+exe = "*"
+title = "*Google Colab*"
+control_type = "*"
+allow = false
+
+[[exclusions]]
+exe = "*"
+title = "*Overleaf*"
+control_type = "*"
+allow = false
+
+[[exclusions]]
+exe = "windowsterminal.exe"
+title = "*"
+control_type = "*"
+allow = false

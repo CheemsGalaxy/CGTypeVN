@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 const CF_UNICODETEXT_FMT: u32 = 13;
@@ -155,8 +155,9 @@ fn read_clipboard_unicode() -> Option<String> {
         let result = if !handle.is_null() {
             let locked = GlobalLock(handle) as *const u16;
             if !locked.is_null() {
+                let max_units = (GlobalSize(handle) / 2).min(512);
                 let mut len = 0usize;
-                while len < 512 && *locked.add(len) != 0 {
+                while len < max_units && *locked.add(len) != 0 {
                     len += 1;
                 }
                 let slice = core::slice::from_raw_parts(locked, len);

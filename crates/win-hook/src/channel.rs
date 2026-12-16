@@ -29,6 +29,7 @@ impl HookControl {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookEvent {
     LanguageToggled { enabled: bool },
+    GameModeSwitched { enabled: bool },
     ClipboardConvertRequested,
     ForegroundChanged { hwnd: usize },
     HookStopped,
@@ -69,6 +70,15 @@ impl EventSender {
                         self.notify_toggle_msg,
                         enabled as usize,
                         0,
+                    );
+                },
+                HookEvent::GameModeSwitched { enabled } if self.notify_toggle_msg != 0 => unsafe {
+                    // lparam = 1 báo daemon chỉ cập nhật icon tray, giữ nguyên enabled gốc trong config
+                    PostMessageW(
+                        self.notify_hwnd as HWND,
+                        self.notify_toggle_msg,
+                        enabled as usize,
+                        1,
                     );
                 },
                 HookEvent::ClipboardConvertRequested if self.notify_clipboard_msg != 0 => unsafe {

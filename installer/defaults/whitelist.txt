@@ -1,0 +1,2 @@
+# Danh sach tu tieng Anh/tu ky thuat giu nguyen goc (moi dong mot tu thuong)
+# Lines starting with # are ignored.

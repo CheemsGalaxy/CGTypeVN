@@ -1,6 +1,9 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use vi_engine::{EngineConfig, InputMethod, ToneRule};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RMENU;
+
+use crate::game_mode::ActiveGameKeys;
 
 // gắn nhãn nhận diện để hook bỏ qua sự kiện phím do chính sendinput phát ra
 pub const MAGIC_EXTRA_INFO: usize = 0x4347_5456;
@@ -79,6 +82,8 @@ pub struct SharedState {
     hotkey_paused: AtomicBool,
     focus_flags: AtomicU8,
     clipboard_restore_delay_ms: AtomicU32,
+    game_focus_gen: AtomicU32,
+    active_game: Mutex<ActiveGameKeys>,
     hook_thread_id: AtomicU32,
     ui_dirty: AtomicBool,
 }
@@ -99,6 +104,8 @@ impl SharedState {
             hotkey_paused: AtomicBool::new(false),
             focus_flags: AtomicU8::new(0),
             clipboard_restore_delay_ms: AtomicU32::new(DEFAULT_CLIPBOARD_RESTORE_DELAY_MS),
+            game_focus_gen: AtomicU32::new(0),
+            active_game: Mutex::new(ActiveGameKeys::default()),
             hook_thread_id: AtomicU32::new(0),
             ui_dirty: AtomicBool::new(false),
         }
@@ -210,6 +217,29 @@ impl SharedState {
 
     pub fn clipboard_restore_delay_ms(&self) -> u32 {
         self.clipboard_restore_delay_ms.load(Ordering::Acquire)
+    }
+
+    pub fn update_active_game(&self, mut next: ActiveGameKeys) -> u32 {
+        let generation = if let Ok(mut guard) = self.active_game.lock() {
+            let next_gen = self.game_focus_gen.load(Ordering::Relaxed).wrapping_add(1);
+            next.generation = next_gen;
+            *guard = next;
+            next_gen
+        } else {
+            self.game_focus_gen.load(Ordering::Relaxed).wrapping_add(1)
+        };
+        // chỉ tăng generation sau khi active_game đã ghi xong để hook không đọc dữ liệu cũ
+        self.game_focus_gen.store(generation, Ordering::Release);
+        generation
+    }
+
+    pub fn game_focus_generation(&self) -> u32 {
+        self.game_focus_gen.load(Ordering::Acquire)
+    }
+
+    // dùng try_lock để callback bàn phím tuyệt đối không bao giờ chờ khóa
+    pub fn load_active_game(&self) -> Option<ActiveGameKeys> {
+        self.active_game.try_lock().ok().map(|g| *g)
     }
 
     pub fn set_hook_thread_id(&self, tid: u32) {

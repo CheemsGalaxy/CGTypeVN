@@ -1,6 +1,7 @@
 pub mod autostart;
 pub mod clipboard;
 pub mod config_store;
+pub mod crash_log;
 pub mod elevation;
 pub mod macros;
 pub mod whitelist;
@@ -14,9 +15,11 @@ pub const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 10;
 pub const WM_APP_SETTINGS_CLOSED: u32 = WM_APP + 11;
 pub const WM_APP_TOGGLE_ADMIN: u32 = WM_APP + 12;
 pub const WM_APP_HOTKEY_RECORDING: u32 = WM_APP + 13;
+pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 14;
 
 pub use autostart::{
-    SingleInstanceGuard, is_auto_start_enabled, is_registry_autostart_enabled, set_auto_start,
+    SingleInstanceGuard, ensure_autostart_silent, is_auto_start_enabled,
+    is_registry_autostart_enabled, set_auto_start,
 };
 pub use clipboard::{
     ClipboardAction, convert_clipboard_preserving_rich_text, convert_legacy_vietnamese_to_unicode,
@@ -24,11 +27,13 @@ pub use clipboard::{
 };
 pub use config_store::{
     AppConfig, Charset, ExclusionRule, config_mtime, default_config_path, format_hotkey_display,
-    load_or_default, parse_hotkey, save,
+    format_hotkey_toml, load_or_default, parse_hotkey, save,
 };
+pub use crash_log::{crash_log_path, install_crash_hook};
 pub use elevation::{is_elevated, relaunch_de_elevated, relaunch_elevated};
 pub use macros::{MacroTable, default_macros_path, expand_dynamic_vars};
 pub use whitelist::{Whitelist, default_whitelist_path, whitelist_mtime};
+pub use win_hook::GameProfile;
 
 // ép windows thu hồi trang bộ nhớ chưa dùng về mức working set tối thiểu
 pub fn trim_working_set() {
@@ -57,14 +62,32 @@ pub fn notify_daemon_hotkey_recording(recording: bool) -> bool {
     post_to_daemon(WM_APP_HOTKEY_RECORDING, recording as usize, 0)
 }
 
+pub fn notify_daemon_open_settings() -> bool {
+    post_to_daemon(WM_APP_OPEN_SETTINGS, 0, 0)
+}
+
 pub fn mark_reopen_settings() {
-    if let Some(path) = reopen_settings_marker_path() {
+    if let Some(path) = marker_path(".cgtypevn-reopen-settings") {
         let _ = std::fs::write(path, b"1");
     }
 }
 
 pub fn take_reopen_settings_marker() -> bool {
-    let Some(path) = reopen_settings_marker_path() else {
+    take_marker(".cgtypevn-reopen-settings")
+}
+
+pub fn mark_silent_restart() {
+    if let Some(path) = marker_path(".cgtypevn-silent-restart") {
+        let _ = std::fs::write(path, b"1");
+    }
+}
+
+pub fn take_silent_restart_marker() -> bool {
+    take_marker(".cgtypevn-silent-restart")
+}
+
+fn take_marker(name: &str) -> bool {
+    let Some(path) = marker_path(name) else {
         return false;
     };
     if path.exists() {
@@ -75,8 +98,8 @@ pub fn take_reopen_settings_marker() -> bool {
     }
 }
 
-fn reopen_settings_marker_path() -> Option<std::path::PathBuf> {
-    Some(default_config_path()?.with_file_name(".cgtypevn-reopen-settings"))
+fn marker_path(name: &str) -> Option<std::path::PathBuf> {
+    Some(default_config_path()?.with_file_name(name))
 }
 
 fn post_to_daemon(msg: u32, wparam: usize, lparam: isize) -> bool {

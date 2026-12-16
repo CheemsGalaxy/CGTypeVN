@@ -8,10 +8,12 @@ use std::thread::{self, JoinHandle};
 use vi_engine::{ViEngine, WhitelistMatcher};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, HHOOK, MSG, PM_NOREMOVE, PeekMessageW,
     PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
@@ -21,6 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::channel::{
     EventReceiver, EventSender, HookControl, HookEvent, WM_CGTYPE_CONTROL, create_event_channel,
 };
+use crate::game_mode::GameChatState;
 use crate::keyboard::{HotkeyTracker, low_level_keyboard_proc};
 use crate::mouse::low_level_mouse_proc;
 use crate::state::SharedState;
@@ -37,6 +40,7 @@ pub(crate) struct HookContext {
     pub macro_expander: Option<MacroExpander>,
     pub last_hwnd: HWND,
     pub is_browser_window: bool,
+    pub game_chat: GameChatState,
 }
 
 impl HookContext {
@@ -47,6 +51,19 @@ impl HookContext {
             self.last_hwnd = fg;
             self.is_browser_window = is_browser_autocomplete_window(fg);
         }
+    }
+
+    pub fn sync_game_mode_if_needed(&mut self) -> Option<bool> {
+        let generation = self.shared.game_focus_generation();
+        if generation == self.game_chat.seen_generation() {
+            return None;
+        }
+        let next = self.shared.load_active_game()?;
+        let next_enabled = self.game_chat.sync_focus(next, self.shared.is_enabled())?;
+        self.shared.set_enabled(next_enabled);
+        self.engine.reset();
+        self.hotkey_tracker.reset();
+        Some(next_enabled)
     }
 }
 
@@ -70,6 +87,16 @@ pub fn reset_current_thread_engine() {
     with_hook_context(|ctx| {
         ctx.engine.reset();
         ctx.hotkey_tracker.reset();
+    });
+}
+
+pub fn sync_game_mode_on_current_thread() -> Option<bool> {
+    with_hook_context(|ctx| ctx.sync_game_mode_if_needed()).flatten()
+}
+
+pub fn notify_manual_toggle_on_current_thread(enabled: bool) {
+    with_hook_context(|ctx| {
+        ctx.game_chat.on_manual_toggle(enabled);
     });
 }
 
@@ -166,6 +193,7 @@ impl LocalHookGuard {
                 macro_expander,
                 last_hwnd: initial_hwnd,
                 is_browser_window: initial_browser,
+                game_chat: GameChatState::default(),
             });
         });
 
@@ -179,6 +207,44 @@ impl LocalHookGuard {
             _os_hooks: os_hooks,
             shared,
         }
+    }
+
+    pub fn reinstall_os_hooks(&mut self) {
+        if self._os_hooks.is_none() {
+            return;
+        }
+        self._os_hooks = None;
+        with_hook_context(|ctx| {
+            ctx.engine.reset();
+            ctx.hotkey_tracker.reset();
+            ctx.hold_bypass_active = false;
+        });
+        self._os_hooks = Some(OsHookGuard::install());
+    }
+
+    // chỉ cài lại hook khi bộ đệm trống và người dùng ngừng nhập đủ lâu để không cắt ngang lúc gõ nhanh
+    pub fn reinstall_if_idle(&mut self) {
+        let buffer_idle = with_hook_context(|ctx| {
+            ctx.engine.displayed_buffer().is_empty() && !ctx.hold_bypass_active
+        })
+        .unwrap_or(false);
+        if buffer_idle && user_idle_for_at_least_ms(5_000) {
+            self.reinstall_os_hooks();
+        }
+    }
+}
+
+fn user_idle_for_at_least_ms(min_idle_ms: u32) -> bool {
+    let mut lii = LASTINPUTINFO {
+        cbSize: core::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe {
+        if GetLastInputInfo(&mut lii) == 0 {
+            return false;
+        }
+        let now = GetTickCount();
+        now.wrapping_sub(lii.dwTime) >= min_idle_ms
     }
 }
 
@@ -273,6 +339,7 @@ fn run_hook_loop(
             macro_expander: None,
             last_hwnd: initial_hwnd,
             is_browser_window: initial_browser,
+            game_chat: GameChatState::default(),
         });
     });
 

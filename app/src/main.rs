@@ -14,31 +14,33 @@ use std::time::Duration;
 
 use app_config::{
     AppConfig, Charset, ClipboardAction, DAEMON_WINDOW_CLASS, SingleInstanceGuard,
-    WM_APP_HOTKEY_RECORDING, WM_APP_RELOAD_CONFIG, WM_APP_SETTINGS_CLOSED, WM_APP_TOGGLE_ADMIN,
-    Whitelist, config_mtime, convert_clipboard_preserving_rich_text, is_auto_start_enabled,
-    is_elevated, is_registry_autostart_enabled, mark_reopen_settings, relaunch_de_elevated,
-    relaunch_elevated, set_auto_start, take_reopen_settings_marker, trim_working_set,
+    WM_APP_HOTKEY_RECORDING, WM_APP_OPEN_SETTINGS, WM_APP_RELOAD_CONFIG, WM_APP_SETTINGS_CLOSED,
+    WM_APP_TOGGLE_ADMIN, Whitelist, config_mtime, convert_clipboard_preserving_rich_text,
+    ensure_autostart_silent, is_auto_start_enabled, is_elevated, mark_reopen_settings,
+    mark_silent_restart, notify_daemon_open_settings, relaunch_de_elevated, relaunch_elevated,
+    set_auto_start, take_reopen_settings_marker, take_silent_restart_marker, trim_working_set,
     whitelist_mtime,
 };
 use vi_engine::InputMethod;
 use win_hook::{
     ContextPolicy, FocusRule, LocalHookGuard, SharedState, UiaMonitorHandle,
-    reset_current_thread_engine,
+    notify_manual_toggle_on_current_thread, reset_current_thread_engine,
+    sync_game_mode_on_current_thread,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::NIN_SELECT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSW,
+    GetMessageW, KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetTimer, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 use crate::tray::{
     CMD_CHARSET_TCVN3, CMD_CHARSET_UNICODE, CMD_CHARSET_VNI_WIN, CMD_CLIPBOARD_CASE,
     CMD_CLIPBOARD_CONVERT, CMD_METHOD_TELEX, CMD_METHOD_VNI, CMD_OPEN_SETTINGS, CMD_QUIT,
-    CMD_TOGGLE_ADMIN, CMD_TOGGLE_VI, TrayHandles, Win32Tray,
+    CMD_TOGGLE_ADMIN, CMD_TOGGLE_CLIPBOARD_FALLBACK, CMD_TOGGLE_VI, TrayHandles, Win32Tray,
 };
 
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\CGTypeVN_SingleInstance";
@@ -49,6 +51,11 @@ const WM_APP_LANGUAGE_TOGGLED: u32 = WM_APP + 21;
 const WM_APP_CONFIG_READY: u32 = WM_APP + 22;
 const WM_APP_POST_STARTUP_TRIM: u32 = WM_APP + 24;
 const WM_APP_CLIPBOARD_CONVERT: u32 = WM_APP + 25;
+const WM_APP_GAME_FOCUS_CHANGED: u32 = WM_APP + 26;
+const TIMER_HOOK_WATCHDOG: usize = 1;
+const HOOK_WATCHDOG_INTERVAL_MS: u32 = 300_000;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -57,6 +64,7 @@ enum WorkerTask {
     ReloadConfig,
     ConvertClipboard(ClipboardAction),
     LaunchSettings { restart: bool },
+    SyncAutostart { elevated: bool },
     Shutdown,
 }
 
@@ -65,6 +73,7 @@ struct DaemonState {
     whitelist: Whitelist,
     shared: Arc<SharedState>,
     tray: Win32Tray,
+    hooks: LocalHookGuard,
     uia: UiaMonitorHandle,
     worker_tx: SyncSender<WorkerTask>,
     reloaded_slot: Arc<std::sync::Mutex<Option<(AppConfig, Whitelist)>>>,
@@ -85,7 +94,9 @@ fn build_context_policy(cfg: &AppConfig) -> ContextPolicy {
         .into_boxed_slice();
     ContextPolicy {
         paced_apps: cfg.paced_apps.clone(),
+        clipboard_fallback_enabled: cfg.clipboard_fallback_enabled,
         clipboard_fallback_apps: cfg.clipboard_fallback_apps.clone(),
+        game_profiles: cfg.game_profiles.clone(),
         rules,
     }
 }
@@ -159,10 +170,13 @@ fn expand_macro_on_hook(word: &[char], out: &mut [char; 256]) -> Option<usize> {
 }
 
 fn main() {
+    app_config::install_crash_hook("cgtypevn");
+
     let smoke_test = std::env::args().any(|arg| arg == "--smoke-test");
     let is_restart = std::env::args().any(|arg| arg == "--restart");
     let no_elevate = std::env::args().any(|arg| arg == "--no-elevate");
     let open_settings_arg = std::env::args().any(|arg| arg == "--open-settings");
+    let silent = std::env::args().any(|arg| arg == "--silent");
 
     if smoke_test {
         let mut v = [0u8; tray::ICON_BUF_LEN];
@@ -177,8 +191,10 @@ fn main() {
     }
 
     let marker_reopen = take_reopen_settings_marker();
-    let should_retry_mutex = is_restart || marker_reopen;
-    let should_open_settings = open_settings_arg || marker_reopen;
+    let marker_silent = take_silent_restart_marker();
+    let should_retry_mutex = is_restart || marker_reopen || marker_silent;
+    let should_open_settings =
+        open_settings_arg || marker_reopen || (!silent && !is_restart && !marker_silent);
 
     let mut instance_guard = if should_retry_mutex {
         SingleInstanceGuard::acquire_with_retry(SINGLE_INSTANCE_MUTEX, 30, 50)
@@ -186,6 +202,10 @@ fn main() {
         SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX)
     };
     if instance_guard.is_none() {
+        // mở thẳng cửa sổ cài đặt của daemon đang chạy khi người dùng mở lại cgtypevn.exe
+        if should_open_settings {
+            let _ = notify_daemon_open_settings();
+        }
         return;
     }
 
@@ -198,7 +218,7 @@ fn main() {
         let args = if should_open_settings {
             "--restart --open-settings"
         } else {
-            "--restart"
+            "--restart --silent"
         };
         let relaunched = std::env::current_exe()
             .ok()
@@ -218,12 +238,7 @@ fn main() {
 
     cfg.run_as_admin = elevated;
     cfg.auto_start = is_auto_start_enabled();
-    // tiến trình mới nâng quyền tự di chuyển autostart từ registry run sang task scheduler quyền cao
-    if elevated && cfg.auto_start && is_registry_autostart_enabled() {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = set_auto_start(true, true, Some(&exe));
-        }
-    }
+    let sync_autostart = cfg.auto_start;
     let whitelist = Whitelist::load_or_default();
 
     let Some(hwnd) = create_daemon_window() else {
@@ -246,7 +261,7 @@ fn main() {
     );
     shared.set_clipboard_restore_delay_ms(cfg.clipboard_restore_delay_ms);
 
-    let _hooks = LocalHookGuard::install_on_current_thread(
+    let hooks = LocalHookGuard::install_on_current_thread(
         Arc::clone(&shared),
         hwnd,
         WM_APP_LANGUAGE_TOGGLED,
@@ -255,7 +270,12 @@ fn main() {
         Some(check_whitelist_on_hook),
         true,
     );
-    let uia = UiaMonitorHandle::start(Arc::clone(&shared), build_context_policy(&cfg));
+    let uia = UiaMonitorHandle::start_with_notify(
+        Arc::clone(&shared),
+        build_context_policy(&cfg),
+        hwnd as usize,
+        WM_APP_GAME_FOCUS_CHANGED,
+    );
 
     let reloaded_slot = Arc::new(std::sync::Mutex::new(None));
     let (worker_tx, worker_rx) = sync_channel::<WorkerTask>(8);
@@ -283,6 +303,9 @@ fn main() {
                     }
                     Ok(WorkerTask::LaunchSettings { restart }) => {
                         if let Err(_err) = spawn_settings_ui(restart) {}
+                    }
+                    Ok(WorkerTask::SyncAutostart { elevated }) => {
+                        ensure_autostart_silent(elevated, None);
                     }
                     Ok(WorkerTask::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
@@ -312,6 +335,7 @@ fn main() {
             whitelist,
             shared: Arc::clone(&shared),
             tray,
+            hooks,
             uia,
             worker_tx: worker_tx.clone(),
             reloaded_slot,
@@ -319,23 +343,46 @@ fn main() {
         });
     });
 
+    if sync_autostart {
+        // đẩy kiểm tra/nâng cấp autostart sang luồng nền để không làm trễ luồng hook lúc khởi động
+        let _ = worker_tx.try_send(WorkerTask::SyncAutostart { elevated });
+    }
     if should_open_settings {
-        let _ = worker_tx.try_send(WorkerTask::LaunchSettings { restart: true });
+        let _ = worker_tx.try_send(WorkerTask::LaunchSettings {
+            restart: is_restart || marker_reopen,
+        });
     }
 
     unsafe {
+        SetTimer(hwnd, TIMER_HOOK_WATCHDOG, HOOK_WATCHDOG_INTERVAL_MS, None);
         PostMessageW(hwnd, WM_APP_POST_STARTUP_TRIM, 0, 0);
     }
 
     let mut msg: MSG = unsafe { zeroed() };
-    while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
+    let mut consecutive_errors = 0u32;
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
+        if ret == 0 {
+            break;
+        }
+        // tránh thoát âm thầm khi getmessagew trả -1 nhất thời
+        if ret < 0 {
+            consecutive_errors += 1;
+            if consecutive_errors >= 16 {
+                break;
+            }
+            continue;
+        }
+        consecutive_errors = 0;
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
 
-    drop(_hooks);
+    unsafe {
+        KillTimer(hwnd, TIMER_HOOK_WATCHDOG);
+    }
     DAEMON.with(|cell| {
         if let Ok(mut borrow) = cell.try_borrow_mut() {
             *borrow = None;
@@ -400,12 +447,14 @@ fn handle_admin_toggle(enable_admin: bool, reopen_settings: bool) {
         let args = if reopen_settings {
             "--restart --open-settings"
         } else {
-            "--restart"
+            "--restart --silent"
         };
         relaunch_elevated(&exe, args)
     } else {
         if reopen_settings {
             mark_reopen_settings();
+        } else {
+            mark_silent_restart();
         }
         relaunch_de_elevated(&exe)
     };
@@ -422,6 +471,7 @@ fn handle_admin_toggle(enable_admin: bool, reopen_settings: bool) {
         }
         Err(_) => {
             let _ = take_reopen_settings_marker();
+            let _ = take_silent_restart_marker();
             // người dùng bấm cancel uac hoặc hạ quyền lỗi: chiếm lại mutex và hoàn tác config
             if !enable_admin && auto_start {
                 let _ = set_auto_start(true, true, Some(&exe));
@@ -493,6 +543,7 @@ fn create_daemon_window() -> Option<HWND> {
             WM_APP_SETTINGS_CLOSED,
             WM_APP_TOGGLE_ADMIN,
             WM_APP_HOTKEY_RECORDING,
+            WM_APP_OPEN_SETTINGS,
         ] {
             ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, ptr::null_mut());
         }
@@ -533,6 +584,7 @@ unsafe extern "system" fn daemon_wnd_proc(
                         state.cfg.engine.enabled = !state.cfg.engine.enabled;
                         state.commit_from_daemon()
                     }) {
+                        notify_manual_toggle_on_current_thread(cfg.engine.enabled);
                         handles.sync(&cfg);
                     }
                 }
@@ -555,6 +607,7 @@ unsafe extern "system" fn daemon_wnd_proc(
                         state.cfg.engine.enabled = !state.cfg.engine.enabled;
                         state.commit_from_daemon()
                     }) {
+                        notify_manual_toggle_on_current_thread(cfg.engine.enabled);
                         handles.sync(&cfg);
                     }
                 }
@@ -612,6 +665,16 @@ unsafe extern "system" fn daemon_wnd_proc(
                             .try_send(WorkerTask::ConvertClipboard(ClipboardAction::ToggleCase));
                     });
                 }
+                CMD_TOGGLE_CLIPBOARD_FALLBACK => {
+                    if let Some((handles, cfg)) = with_daemon(|state| {
+                        state.cfg.clipboard_fallback_enabled =
+                            !state.cfg.clipboard_fallback_enabled;
+                        state.uia.update_policy(build_context_policy(&state.cfg));
+                        state.commit_from_daemon()
+                    }) {
+                        handles.sync(&cfg);
+                    }
+                }
                 CMD_TOGGLE_ADMIN => {
                     handle_admin_toggle(!is_elevated(), false);
                 }
@@ -631,13 +694,27 @@ unsafe extern "system" fn daemon_wnd_proc(
         }
         WM_APP_LANGUAGE_TOGGLED => {
             let enabled = wparam != 0;
+            let transient = lparam != 0;
             if let Some((handles, cfg)) = with_daemon(|state| {
                 state.cfg.engine.enabled = enabled;
-                let _ = state
-                    .worker_tx
-                    .try_send(WorkerTask::SaveConfig(state.cfg.clone()));
+                if !transient {
+                    let _ = state
+                        .worker_tx
+                        .try_send(WorkerTask::SaveConfig(state.cfg.clone()));
+                }
                 (state.tray.handles(), state.cfg.clone())
             }) {
+                handles.sync(&cfg);
+            }
+            return 0;
+        }
+        WM_APP_GAME_FOCUS_CHANGED => {
+            if let Some(enabled) = sync_game_mode_on_current_thread()
+                && let Some((handles, cfg)) = with_daemon(|state| {
+                    state.cfg.engine.enabled = enabled;
+                    (state.tray.handles(), state.cfg.clone())
+                })
+            {
                 handles.sync(&cfg);
             }
             return 0;
@@ -690,6 +767,14 @@ unsafe extern "system" fn daemon_wnd_proc(
             });
             return 0;
         }
+        WM_APP_OPEN_SETTINGS => {
+            let _ = with_daemon(|state| {
+                let _ = state
+                    .worker_tx
+                    .try_send(WorkerTask::LaunchSettings { restart: false });
+            });
+            return 0;
+        }
         WM_APP_SETTINGS_CLOSED => {
             let _ = with_daemon(|state| {
                 state.shared.set_hotkey_paused(false);
@@ -699,6 +784,24 @@ unsafe extern "system" fn daemon_wnd_proc(
         }
         WM_APP_POST_STARTUP_TRIM => {
             trim_working_set();
+            return 0;
+        }
+        WM_TIMER => {
+            if wparam == TIMER_HOOK_WATCHDOG {
+                let _ = with_daemon(|state| {
+                    state.hooks.reinstall_if_idle();
+                });
+            }
+            return 0;
+        }
+        WM_POWERBROADCAST => {
+            if matches!(wparam, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC) {
+                let _ = with_daemon(|state| {
+                    state.shared.set_force_bypass(false);
+                    state.hooks.reinstall_os_hooks();
+                    state.uia.refresh_focus();
+                });
+            }
             return 0;
         }
         WM_DESTROY => unsafe {

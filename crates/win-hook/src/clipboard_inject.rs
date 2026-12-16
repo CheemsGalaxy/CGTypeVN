@@ -1,7 +1,7 @@
 use core::mem::{size_of, zeroed};
 use core::ptr;
 use std::sync::OnceLock;
-use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,9 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput, VK_LCONTROL};
 
-use crate::injector::{InjectGuard, make_vk_input, send_replacement, snapshot_held_modifiers};
+use crate::injector::{
+    InjectGuard, make_vk_input, send_replacement_with_mods, snapshot_held_modifiers,
+};
 
 const CF_UNICODETEXT: u32 = 13;
 const VK_V: u16 = 0x56;
@@ -39,7 +41,7 @@ static CLIPBOARD_SENDER: OnceLock<SyncSender<ClipboardJob>> = OnceLock::new();
 
 fn clipboard_sender() -> &'static SyncSender<ClipboardJob> {
     CLIPBOARD_SENDER.get_or_init(|| {
-        let (tx, rx) = sync_channel::<ClipboardJob>(16);
+        let (tx, rx) = sync_channel::<ClipboardJob>(64);
         let _ = thread::Builder::new()
             .name("cgtype-clipboard-fallback".to_string())
             .spawn(move || {
@@ -100,7 +102,7 @@ pub(crate) fn send_clipboard_replacement(
     restore_delay_ms: u32,
 ) -> u32 {
     if text.is_empty() {
-        return send_replacement(backspaces, &[], browser_safe_mode);
+        return send_replacement_with_mods(backspaces, &[], browser_safe_mode, false);
     }
     let mut buf = ['\0'; 256];
     let len = text.len().min(buf.len());
@@ -112,16 +114,24 @@ pub(crate) fn send_clipboard_replacement(
         browser_safe: browser_safe_mode,
         restore_delay_ms,
     };
-    if clipboard_sender().try_send(job).is_ok() {
-        (backspaces as u32) * 2 + 4
-    } else {
-        0
+    match clipboard_sender().try_send(job) {
+        Ok(()) => (backspaces as u32) * 2 + 4,
+        // rơi về sendinput trực tiếp nếu hàng đợi clipboard đầy để không bao giờ nuốt mất phím
+        Err(TrySendError::Full(dropped)) | Err(TrySendError::Disconnected(dropped)) => {
+            let n = (dropped.text_len as usize).min(dropped.text.len());
+            send_replacement_with_mods(
+                dropped.backspaces,
+                &dropped.text[..n],
+                dropped.browser_safe,
+                true,
+            )
+        }
     }
 }
 
 fn perform_clipboard_paste(backspaces: u8, text: &[char], browser_safe_mode: bool) {
     if backspaces > 0 {
-        let _ = send_replacement(backspaces, &[], browser_safe_mode);
+        let _ = send_replacement_with_mods(backspaces, &[], browser_safe_mode, true);
     }
     if !write_unicode_to_clipboard(text) {
         return;
@@ -228,14 +238,35 @@ pub(crate) fn snapshot_clipboard() -> ClipboardSnapshot {
 }
 
 pub(crate) fn write_unicode_to_clipboard(text: &[char]) -> bool {
-    let mut wide = Vec::with_capacity(text.len() + 1);
+    let mut stack_buf = [0u16; 512];
+    let mut stack_len = 0usize;
+    let mut overflow: Option<Vec<u16>> = None;
     let mut utf16_pair = [0u16; 2];
-    for &ch in text {
-        wide.extend_from_slice(ch.encode_utf16(&mut utf16_pair));
-    }
-    wide.push(0);
 
-    let byte_len = wide.len() * size_of::<u16>();
+    for &ch in text {
+        let units = ch.encode_utf16(&mut utf16_pair);
+        if let Some(vec) = overflow.as_mut() {
+            vec.extend_from_slice(units);
+        } else if stack_len + units.len() < stack_buf.len() {
+            stack_buf[stack_len..stack_len + units.len()].copy_from_slice(units);
+            stack_len += units.len();
+        } else {
+            let mut vec = Vec::with_capacity(text.len() + 2);
+            vec.extend_from_slice(&stack_buf[..stack_len]);
+            vec.extend_from_slice(units);
+            overflow = Some(vec);
+        }
+    }
+
+    let wide_slice: &[u16] = if let Some(vec) = overflow.as_mut() {
+        vec.push(0);
+        vec.as_slice()
+    } else {
+        stack_buf[stack_len] = 0;
+        &stack_buf[..=stack_len]
+    };
+
+    let byte_len = core::mem::size_of_val(wide_slice);
     let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
     if hmem.is_null() {
         return false;
@@ -247,7 +278,7 @@ pub(crate) fn write_unicode_to_clipboard(text: &[char]) -> bool {
         return false;
     }
     unsafe {
-        ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        ptr::copy_nonoverlapping(wide_slice.as_ptr(), dst, wide_slice.len());
         GlobalUnlock(hmem);
     }
 

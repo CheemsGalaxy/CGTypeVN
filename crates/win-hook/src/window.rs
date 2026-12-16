@@ -19,7 +19,7 @@ pub fn is_browser_autocomplete_class(class_name: &str) -> bool {
 }
 
 // đọc class name trên stack để tránh cấp phát string khi chuyển cửa sổ liên tục
-pub fn is_browser_autocomplete_window(hwnd: HWND) -> bool {
+pub(crate) fn is_browser_autocomplete_window(hwnd: HWND) -> bool {
     if hwnd.is_null() {
         return false;
     }
@@ -45,7 +45,7 @@ pub fn is_browser_autocomplete_window(hwnd: HWND) -> bool {
         .unwrap_or(false)
 }
 
-pub unsafe extern "system" fn win_event_proc(
+pub(crate) unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
     hwnd: HWND,
@@ -58,6 +58,7 @@ pub unsafe extern "system" fn win_event_proc(
     with_hook_context(|ctx| {
         ctx.engine.reset();
         ctx.hotkey_tracker.reset();
+        ctx.hold_bypass_active = false;
         ctx.last_hwnd = hwnd;
         ctx.is_browser_window = browser_safe;
         ctx.events.emit(HookEvent::ForegroundChanged {

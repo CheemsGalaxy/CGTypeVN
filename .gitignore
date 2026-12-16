@@ -1,7 +1,10 @@
 /target
+/dist/
+*.exe
 *.pdb
 *.log
 .cgtypevn-reopen-settings
+.cgtypevn-silent-restart
 .antigravity/
 .gemini/
 .cursor/

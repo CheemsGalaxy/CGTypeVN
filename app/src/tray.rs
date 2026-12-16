@@ -33,6 +33,7 @@ pub const CMD_QUIT: usize = 1008;
 pub const CMD_CLIPBOARD_CONVERT: usize = 1009;
 pub const CMD_CLIPBOARD_CASE: usize = 1010;
 pub const CMD_TOGGLE_ADMIN: usize = 1011;
+pub const CMD_TOGGLE_CLIPBOARD_FALLBACK: usize = 1012;
 
 #[derive(Clone, Copy)]
 pub struct TrayHandles {
@@ -124,6 +125,12 @@ impl TrayHandles {
                 CMD_CLIPBOARD_CASE,
                 "Đổi HOA / thường Clipboard",
                 false,
+            );
+            append_item(
+                menu,
+                CMD_TOGGLE_CLIPBOARD_FALLBACK,
+                "Chế độ Clipboard cho Game",
+                cfg.clipboard_fallback_enabled,
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
             append_item(
@@ -225,7 +232,9 @@ unsafe fn append_submenu(
     let mut wide = [0u16; 64];
     write_wide_buf(&mut wide, label);
     unsafe {
-        AppendMenuW(menu, MF_POPUP, submenu as usize, wide.as_ptr());
+        if AppendMenuW(menu, MF_POPUP, submenu as usize, wide.as_ptr()) == 0 {
+            DestroyMenu(submenu);
+        }
     }
 }
 
@@ -402,4 +411,44 @@ fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
     let proj_x = ax + t * vx;
     let proj_y = ay + t * vy;
     ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Threading::{
+        GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
+    };
+
+    #[test]
+    fn tray_toggle_badge_and_hicon_cycle_ten_thousand_times_without_gdi_leak() {
+        let mut vi = [0u8; ICON_BUF_LEN];
+        let mut en = [0u8; ICON_BUF_LEN];
+        let mut cfg = AppConfig::default();
+
+        // tạo trước một cặp icon để khởi động bộ nhớ gdi ổn định trước khi đo
+        let warmup = create_badge_hicon(true).expect("tạo icon khởi động thất bại");
+        unsafe { DestroyIcon(warmup) };
+
+        let proc_handle = unsafe { GetCurrentProcess() };
+        let gdi_before = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
+
+        for i in 0..10_000usize {
+            let enabled = i % 2 == 0;
+            cfg.engine.enabled = enabled;
+            if enabled {
+                render_badge_bgra(true, &mut vi);
+            } else {
+                render_badge_bgra(false, &mut en);
+            }
+            let hicon = create_badge_hicon(enabled).expect("tạo hicon trong stress test thất bại");
+            unsafe {
+                assert_ne!(DestroyIcon(hicon), 0);
+            }
+        }
+        assert_ne!(vi, en);
+
+        let gdi_after = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
+        assert_eq!(gdi_before, gdi_after, "phát hiện rò rỉ gdi handle");
+    }
 }

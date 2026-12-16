@@ -187,7 +187,7 @@ impl ViEngine {
         }
 
         let current = self.displayed_buffer.as_slice();
-        if len + 1 == current.len() && &target[..len] == &current[..len] {
+        if len + 1 == current.len() && target[..len] == current[..len] {
             self.displayed_buffer.set_chars(&target[..len]);
             return KeyAction::PassThrough;
         }

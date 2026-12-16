@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, S_OK, SysFreeString};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, S_OK, SysFreeString, SysStringLen};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -14,10 +14,11 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
 };
 use windows_sys::core::{GUID, HRESULT};
 
+use crate::game_mode::{ActiveGameKeys, GameProfile};
 use crate::state::{
     FOCUS_FLAG_CLIPBOARD_FALLBACK, FOCUS_FLAG_OMNIBOX, FOCUS_FLAG_PACED_INJECTION,
     FOCUS_FLAG_UIA_READY, SharedState,
@@ -36,6 +37,7 @@ const UIA_PANE_CONTROL_TYPE_ID: i32 = 50033;
 
 const E_NOINTERFACE: HRESULT = 0x8000_4002u32 as i32;
 const DEBOUNCE_MS: u64 = 40;
+const BYPASS_RECOVERY_POLL_MS: u64 = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusRule {
@@ -45,18 +47,61 @@ pub struct FocusRule {
     pub allow: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ContextPolicy {
     pub paced_apps: Box<[Box<str>]>,
+    pub clipboard_fallback_enabled: bool,
     pub clipboard_fallback_apps: Box<[Box<str>]>,
+    pub game_profiles: Box<[GameProfile]>,
     pub rules: Box<[FocusRule]>,
 }
 
+impl Default for ContextPolicy {
+    fn default() -> Self {
+        Self {
+            paced_apps: Box::default(),
+            clipboard_fallback_enabled: true,
+            clipboard_fallback_apps: Box::default(),
+            game_profiles: Box::default(),
+            rules: Box::default(),
+        }
+    }
+}
+
 impl ContextPolicy {
+    pub fn match_game_profile(
+        &self,
+        exe_path_lower: &str,
+        exe_name_lower: &str,
+    ) -> Option<&GameProfile> {
+        self.game_profiles
+            .iter()
+            .find(|p| p.matches_process(exe_path_lower, exe_name_lower))
+    }
+
     pub fn evaluate(
         &self,
         is_password: bool,
         exe_lower: &str,
+        window_title: &str,
+        control_type: &str,
+        is_omnibox: bool,
+    ) -> (bool, u8) {
+        self.evaluate_with_path(
+            is_password,
+            exe_lower,
+            exe_lower,
+            window_title,
+            control_type,
+            is_omnibox,
+        )
+    }
+
+    pub fn evaluate_with_path(
+        &self,
+        is_password: bool,
+        exe_path_lower: &str,
+        exe_name_lower: &str,
         window_title: &str,
         control_type: &str,
         is_omnibox: bool,
@@ -68,14 +113,15 @@ impl ContextPolicy {
         if self
             .paced_apps
             .iter()
-            .any(|app| wildcard_match_ci(app, exe_lower))
+            .any(|app| wildcard_match_ci(app, exe_name_lower))
         {
             flags |= FOCUS_FLAG_PACED_INJECTION;
         }
-        if self
-            .clipboard_fallback_apps
-            .iter()
-            .any(|app| wildcard_match_ci(app, exe_lower))
+        if self.clipboard_fallback_enabled
+            && self
+                .clipboard_fallback_apps
+                .iter()
+                .any(|app| wildcard_match_ci(app, exe_name_lower))
         {
             flags |= FOCUS_FLAG_CLIPBOARD_FALLBACK;
         }
@@ -84,8 +130,16 @@ impl ContextPolicy {
             return (true, flags);
         }
 
+        // ưu tiên game profile để không bị exclusion chặn khi người dùng mở khung chat
+        if self
+            .match_game_profile(exe_path_lower, exe_name_lower)
+            .is_some()
+        {
+            return (false, flags);
+        }
+
         for rule in self.rules.iter() {
-            if wildcard_match_ci(&rule.exe, exe_lower)
+            if wildcard_match_ci(&rule.exe, exe_name_lower)
                 && wildcard_match_ci(&rule.title, window_title)
                 && wildcard_match_ci(&rule.control_type, control_type)
             {
@@ -184,6 +238,15 @@ pub struct UiaMonitorHandle {
 
 impl UiaMonitorHandle {
     pub fn start(shared: Arc<SharedState>, initial_policy: ContextPolicy) -> Self {
+        Self::start_with_notify(shared, initial_policy, 0, 0)
+    }
+
+    pub fn start_with_notify(
+        shared: Arc<SharedState>,
+        initial_policy: ContextPolicy,
+        notify_hwnd: usize,
+        game_focus_msg: u32,
+    ) -> Self {
         let policy = Arc::new(RwLock::new(initial_policy));
         let worker_policy = Arc::clone(&policy);
         let (signal_tx, signal_rx) = sync_channel::<UiaSignal>(8);
@@ -194,7 +257,16 @@ impl UiaMonitorHandle {
 
         let join_handle = thread::Builder::new()
             .name("cgtype-uia-context".to_string())
-            .spawn(move || run_uia_loop(shared, worker_policy, cb_tx, signal_rx))
+            .spawn(move || {
+                run_uia_loop(
+                    shared,
+                    worker_policy,
+                    cb_tx,
+                    signal_rx,
+                    notify_hwnd,
+                    game_focus_msg,
+                )
+            })
             .ok();
 
         Self {
@@ -208,6 +280,10 @@ impl UiaMonitorHandle {
         if let Ok(mut guard) = self.policy.write() {
             *guard = next;
         }
+        let _ = self.signal_tx.try_send(UiaSignal::FocusChanged);
+    }
+
+    pub fn refresh_focus(&self) {
         let _ = self.signal_tx.try_send(UiaSignal::FocusChanged);
     }
 
@@ -310,6 +386,8 @@ fn run_uia_loop(
     policy: Arc<RwLock<ContextPolicy>>,
     cb_tx: SyncSender<UiaSignal>,
     signal_rx: std::sync::mpsc::Receiver<UiaSignal>,
+    notify_hwnd: usize,
+    game_focus_msg: u32,
 ) {
     let com_hr = unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) };
     let com_inited = com_hr >= 0;
@@ -338,12 +416,41 @@ fn run_uia_loop(
     })) as *mut c_void;
 
     let subscribed = unsafe { uia_add_focus_handler(uia_raw, handler_ptr) } >= 0;
+    let mut last_game_focus: Option<(usize, ActiveGameKeys)> = None;
 
-    inspect_and_publish(uia_raw, &shared, &policy);
+    inspect_and_publish(
+        uia_raw,
+        &shared,
+        &policy,
+        &mut last_game_focus,
+        notify_hwnd,
+        game_focus_msg,
+    );
 
     loop {
-        match signal_rx.recv() {
-            Ok(UiaSignal::Shutdown) | Err(_) => break,
+        // chỉ kiểm tra định kỳ khi đang bật force_bypass để tránh kẹt trạng thái nếu uia bỏ lỡ sự kiện focus
+        let next_signal = if shared.is_force_bypass() {
+            match signal_rx.recv_timeout(Duration::from_millis(BYPASS_RECOVERY_POLL_MS)) {
+                Ok(sig) => Ok(sig),
+                Err(RecvTimeoutError::Timeout) => {
+                    inspect_and_publish(
+                        uia_raw,
+                        &shared,
+                        &policy,
+                        &mut last_game_focus,
+                        notify_hwnd,
+                        game_focus_msg,
+                    );
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => Err(()),
+            }
+        } else {
+            signal_rx.recv().map_err(|_| ())
+        };
+
+        match next_signal {
+            Ok(UiaSignal::Shutdown) | Err(()) => break,
             Ok(UiaSignal::FocusChanged) => {
                 // gộp nhiều sự kiện alt+tab liên tiếp trong cửa sổ 40ms để giữ cpu tối thiểu
                 loop {
@@ -356,7 +463,14 @@ fn run_uia_loop(
                         Err(RecvTimeoutError::Timeout) => break,
                     }
                 }
-                inspect_and_publish(uia_raw, &shared, &policy);
+                inspect_and_publish(
+                    uia_raw,
+                    &shared,
+                    &policy,
+                    &mut last_game_focus,
+                    notify_hwnd,
+                    game_focus_msg,
+                );
             }
         }
     }
@@ -377,7 +491,14 @@ fn cleanup_uia(uia_raw: *mut c_void, handler_ptr: *mut c_void, subscribed: bool,
     }
 }
 
-fn inspect_and_publish(uia_raw: *mut c_void, shared: &SharedState, policy: &RwLock<ContextPolicy>) {
+fn inspect_and_publish(
+    uia_raw: *mut c_void,
+    shared: &SharedState,
+    policy: &RwLock<ContextPolicy>,
+    last_game_focus: &mut Option<(usize, ActiveGameKeys)>,
+    notify_hwnd: usize,
+    game_focus_msg: u32,
+) {
     let mut is_password = false;
     let mut ctrl_type = 0i32;
     let mut name = String::new();
@@ -395,16 +516,37 @@ fn inspect_and_publish(uia_raw: *mut c_void, shared: &SharedState, policy: &RwLo
     }
 
     let hwnd = unsafe { GetForegroundWindow() };
-    let exe_lower = foreground_exe_name_lower(hwnd);
+    let (exe_path_lower, exe_name_lower) = foreground_exe_info_lower(hwnd);
     let title = foreground_window_title(hwnd);
     let is_omnibox = is_omnibox_element(ctrl_type, &name, &auto_id);
     let ctrl_str = control_type_name(ctrl_type);
 
     if let Ok(guard) = policy.read() {
-        let (force_bypass, focus_flags) =
-            guard.evaluate(is_password, &exe_lower, &title, ctrl_str, is_omnibox);
+        let (force_bypass, focus_flags) = guard.evaluate_with_path(
+            is_password,
+            &exe_path_lower,
+            &exe_name_lower,
+            &title,
+            ctrl_str,
+            is_omnibox,
+        );
         shared.set_force_bypass(force_bypass);
         shared.set_focus_flags(focus_flags);
+
+        let next_keys = match guard.match_game_profile(&exe_path_lower, &exe_name_lower) {
+            Some(profile) => ActiveGameKeys::from_profile(profile, 0),
+            None => ActiveGameKeys::default(),
+        };
+        let next_focus = (hwnd as usize, next_keys);
+        if last_game_focus.as_ref() != Some(&next_focus) {
+            *last_game_focus = Some(next_focus);
+            shared.update_active_game(next_keys);
+            if notify_hwnd != 0 && game_focus_msg != 0 {
+                unsafe {
+                    PostMessageW(notify_hwnd as HWND, game_focus_msg, 0, 0);
+                }
+            }
+        }
     }
 }
 
@@ -420,18 +562,18 @@ fn foreground_window_title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
-fn foreground_exe_name_lower(hwnd: HWND) -> String {
+fn foreground_exe_info_lower(hwnd: HWND) -> (String, String) {
     if hwnd.is_null() {
-        return String::new();
+        return (String::new(), String::new());
     }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     if pid == 0 {
-        return String::new();
+        return (String::new(), String::new());
     }
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if proc_handle.is_null() {
-        return String::new();
+        return (String::new(), String::new());
     }
 
     let mut path_buf = [0u16; 260];
@@ -439,14 +581,16 @@ fn foreground_exe_name_lower(hwnd: HWND) -> String {
     let ok = unsafe { QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut len) };
     unsafe { CloseHandle(proc_handle) };
     if ok == 0 || len == 0 {
-        return String::new();
+        return (String::new(), String::new());
     }
 
-    let full = String::from_utf16_lossy(&path_buf[..len as usize]);
-    full.rsplit('\\')
+    let full_lower = String::from_utf16_lossy(&path_buf[..len as usize]).to_ascii_lowercase();
+    let name_lower = full_lower
+        .rsplit('\\')
         .next()
-        .unwrap_or(&full)
-        .to_ascii_lowercase()
+        .unwrap_or(&full_lower)
+        .to_string();
+    (full_lower, name_lower)
 }
 
 unsafe fn vtbl_slot(obj: *mut c_void, slot: usize) -> *const c_void {
@@ -530,8 +674,9 @@ unsafe fn read_bstr_slot(elem: *mut c_void, slot: usize) -> String {
         if f(elem, &mut bstr) < 0 || bstr.is_null() {
             return String::new();
         }
+        let max_len = (SysStringLen(bstr) as usize).min(512);
         let mut len = 0usize;
-        while len < 512 && *bstr.add(len) != 0 {
+        while len < max_len && *bstr.add(len) != 0 {
             len += 1;
         }
         let text = String::from_utf16_lossy(core::slice::from_raw_parts(bstr, len));

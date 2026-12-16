@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use vi_engine::{EngineConfig, InputMethod, ToneRule};
-use win_hook::{DEFAULT_CLIPBOARD_RESTORE_DELAY_MS, ToggleHotkey};
+use win_hook::{DEFAULT_CLIPBOARD_RESTORE_DELAY_MS, GameProfile, ToggleHotkey};
 
 use crate::macros::MacroTable;
 
@@ -70,9 +70,11 @@ pub struct AppConfig {
     pub trigger_on_tab_only: bool,
     pub auto_start: bool,
     pub run_as_admin: bool,
+    pub clipboard_fallback_enabled: bool,
     pub clipboard_restore_delay_ms: u32,
     pub paced_apps: Box<[Box<str>]>,
     pub clipboard_fallback_apps: Box<[Box<str>]>,
+    pub game_profiles: Box<[GameProfile]>,
     pub exclusions: Box<[ExclusionRule]>,
     pub macros: MacroTable,
 }
@@ -88,9 +90,11 @@ impl Default for AppConfig {
             trigger_on_tab_only: true,
             auto_start: false,
             run_as_admin: false,
+            clipboard_fallback_enabled: true,
             clipboard_restore_delay_ms: DEFAULT_CLIPBOARD_RESTORE_DELAY_MS,
             paced_apps: default_paced_apps(),
             clipboard_fallback_apps: default_clipboard_fallback_apps(),
+            game_profiles: Box::default(),
             exclusions: default_exclusion_rules(),
             macros: MacroTable::default(),
         }
@@ -356,9 +360,10 @@ pub fn load_or_default() -> AppConfig {
         return AppConfig::default();
     };
     let Ok(content) = fs::read_to_string(path) else {
-        let mut cfg = AppConfig::default();
-        cfg.macros = MacroTable::load_or_default();
-        return cfg;
+        return AppConfig {
+            macros: MacroTable::load_or_default(),
+            ..AppConfig::default()
+        };
     };
     let mut cfg = parse_toml(&content);
     if cfg.macros.is_empty() {
@@ -389,7 +394,7 @@ pub fn serialize_toml(cfg: &AppConfig) -> String {
     let hotkey = format_hotkey_toml(cfg.hotkey);
 
     let mut out = format!(
-        "enabled = {}\ninput_method = \"{}\"\ncharset = \"{}\"\ntone_rule = \"{}\"\nfree_tone_marking = {}\nspell_check = {}\nrestore_on_esc = {}\nsmart_w = {}\nmacro_enabled = {}\ntrigger_on_tab_only = {}\nhotkey = \"{}\"\nhold_bypass_vk = {}\nauto_start = {}\nrun_as_admin = {}\nclipboard_restore_delay_ms = {}\n",
+        "enabled = {}\ninput_method = \"{}\"\ncharset = \"{}\"\ntone_rule = \"{}\"\nfree_tone_marking = {}\nspell_check = {}\nrestore_on_esc = {}\nsmart_w = {}\nmacro_enabled = {}\ntrigger_on_tab_only = {}\nhotkey = \"{}\"\nhold_bypass_vk = {}\nauto_start = {}\nrun_as_admin = {}\nclipboard_fallback_enabled = {}\nclipboard_restore_delay_ms = {}\n",
         cfg.engine.enabled,
         method,
         cfg.charset.as_str(),
@@ -404,6 +409,7 @@ pub fn serialize_toml(cfg: &AppConfig) -> String {
         cfg.hold_bypass_vk,
         cfg.auto_start,
         cfg.run_as_admin,
+        cfg.clipboard_fallback_enabled,
         cfg.clipboard_restore_delay_ms,
     );
 
@@ -438,6 +444,28 @@ pub fn serialize_toml(cfg: &AppConfig) -> String {
         out.push_str(if rule.allow { "true\n" } else { "false\n" });
     }
 
+    for profile in cfg.game_profiles.iter() {
+        out.push_str("\n[[game_profiles]]\n");
+        out.push_str("name = \"");
+        push_toml_escaped(&mut out, &profile.name);
+        out.push_str("\"\nexecutable = \"");
+        push_toml_escaped(&mut out, &profile.executable);
+        out.push_str("\"\nenabled = ");
+        out.push_str(if profile.enabled { "true\n" } else { "false\n" });
+        let act: Vec<Box<str>> = profile
+            .activate_keys
+            .iter()
+            .map(|&hk| format_hotkey_toml(hk).into_boxed_str())
+            .collect();
+        push_string_array_line(&mut out, "activate_keys", &act);
+        let deact: Vec<Box<str>> = profile
+            .deactivate_keys
+            .iter()
+            .map(|&hk| format_hotkey_toml(hk).into_boxed_str())
+            .collect();
+        push_string_array_line(&mut out, "deactivate_keys", &deact);
+    }
+
     out
 }
 
@@ -446,6 +474,7 @@ pub fn parse_toml(content: &str) -> AppConfig {
     let mut section = Section::Root;
     let mut parsed_macros: Vec<(Box<str>, Box<str>)> = Vec::new();
     let mut parsed_rules: Vec<ExclusionRule> = Vec::new();
+    let mut parsed_games: Vec<GameProfile> = Vec::new();
     let mut saw_exclusions = false;
 
     for line in content.lines() {
@@ -465,6 +494,17 @@ pub fn parse_toml(content: &str) -> AppConfig {
                 title: Box::from("*"),
                 control_type: Box::from("*"),
                 allow: false,
+            });
+            continue;
+        }
+        if trimmed == "[[game_profiles]]" {
+            section = Section::GameProfile;
+            parsed_games.push(GameProfile {
+                name: Box::from(""),
+                executable: Box::from(""),
+                enabled: true,
+                activate_keys: Box::default(),
+                deactivate_keys: Box::default(),
             });
             continue;
         }
@@ -513,6 +553,10 @@ pub fn parse_toml(content: &str) -> AppConfig {
                 }
                 "auto_start" => cfg.auto_start = parse_bool(&val, cfg.auto_start),
                 "run_as_admin" => cfg.run_as_admin = parse_bool(&val, cfg.run_as_admin),
+                "clipboard_fallback_enabled" => {
+                    cfg.clipboard_fallback_enabled =
+                        parse_bool(&val, cfg.clipboard_fallback_enabled)
+                }
                 "clipboard_restore_delay_ms" => {
                     if let Ok(ms) = val.parse::<u32>() {
                         cfg.clipboard_restore_delay_ms = ms;
@@ -547,6 +591,26 @@ pub fn parse_toml(content: &str) -> AppConfig {
                     }
                 }
             }
+            Section::GameProfile => {
+                if let Some(profile) = parsed_games.last_mut() {
+                    match key {
+                        "name" => profile.name = val.into_boxed_str(),
+                        "executable" => profile.executable = val.into_boxed_str(),
+                        "enabled" => profile.enabled = parse_bool(&val, profile.enabled),
+                        "activate_keys" => {
+                            if let Some(keys) = parse_hotkey_array(raw_val.trim()) {
+                                profile.activate_keys = keys;
+                            }
+                        }
+                        "deactivate_keys" => {
+                            if let Some(keys) = parse_hotkey_array(raw_val.trim()) {
+                                profile.deactivate_keys = keys;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Section::Other => {}
         }
     }
@@ -557,6 +621,9 @@ pub fn parse_toml(content: &str) -> AppConfig {
     if saw_exclusions {
         cfg.exclusions = parsed_rules.into_boxed_slice();
     }
+    if !parsed_games.is_empty() {
+        cfg.game_profiles = parsed_games.into_boxed_slice();
+    }
     cfg
 }
 
@@ -565,7 +632,18 @@ enum Section {
     Root,
     Macros,
     Exclusion,
+    GameProfile,
     Other,
+}
+
+fn parse_hotkey_array(raw: &str) -> Option<Box<[ToggleHotkey]>> {
+    let items = parse_string_array(raw, false)?;
+    let keys: Vec<ToggleHotkey> = items
+        .iter()
+        .map(|s| parse_hotkey(s))
+        .filter(|hk| !(hk.modifiers == 0 && hk.virtual_key == 0))
+        .collect();
+    Some(keys.into_boxed_slice())
 }
 
 fn parse_bool(raw: &str, default_val: bool) -> bool {
@@ -660,23 +738,57 @@ mod tests {
 
     #[test]
     fn portable_config_toml_roundtrip_preserves_macros_and_rules() {
-        let mut cfg = AppConfig::default();
-        cfg.macro_enabled = true;
-        cfg.trigger_on_tab_only = true;
-        cfg.run_as_admin = true;
-        cfg.clipboard_restore_delay_ms = 40;
-        cfg.clipboard_fallback_apps =
-            vec![Box::from("GenshinImpact.exe"), Box::from("Honkai.exe")].into_boxed_slice();
-        cfg.macros = MacroTable::from_pairs(vec![
-            ("dt".into(), "Ngày {{date}} lúc {{time}}".into()),
-            ("vn".into(), "Việt Nam".into()),
-        ]);
+        let mut lol = GameProfile::default_for_exe("League of Legends", "League of Legends.exe");
+        lol.activate_keys = vec![
+            parse_hotkey("Enter"),
+            parse_hotkey("Shift + Enter"),
+            parse_hotkey("T"),
+            parse_hotkey("/"),
+        ]
+        .into_boxed_slice();
+        let cfg = AppConfig {
+            macro_enabled: true,
+            trigger_on_tab_only: true,
+            run_as_admin: true,
+            clipboard_fallback_enabled: false,
+            clipboard_restore_delay_ms: 40,
+            clipboard_fallback_apps: vec![Box::from("GenshinImpact.exe"), Box::from("Honkai.exe")]
+                .into_boxed_slice(),
+            game_profiles: vec![lol].into_boxed_slice(),
+            macros: MacroTable::from_pairs(vec![
+                ("dt".into(), "Ngày {{date}} lúc {{time}}".into()),
+                ("vn".into(), "Việt Nam".into()),
+            ]),
+            ..AppConfig::default()
+        };
 
         let text = serialize_toml(&cfg);
+        assert!(text.contains("clipboard_fallback_enabled = false"));
         assert!(text.contains("clipboard_fallback_apps = [\"GenshinImpact.exe\", \"Honkai.exe\"]"));
         assert!(text.contains("clipboard_restore_delay_ms = 40"));
+        assert!(text.contains("[[game_profiles]]"));
         let parsed = parse_toml(&text);
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn config_hot_reload_roundtrip_stress_ten_thousand_times() {
+        let mut cfg = AppConfig {
+            clipboard_fallback_enabled: true,
+            macro_enabled: true,
+            ..AppConfig::default()
+        };
+        for i in 0..10_000usize {
+            cfg.engine.enabled = i % 2 == 0;
+            cfg.clipboard_fallback_enabled = i % 3 == 0;
+            let serialized = serialize_toml(&cfg);
+            let parsed = parse_toml(&serialized);
+            assert_eq!(parsed.engine.enabled, cfg.engine.enabled);
+            assert_eq!(
+                parsed.clipboard_fallback_enabled,
+                cfg.clipboard_fallback_enabled
+            );
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ pub(crate) const fn is_mouse_reset_message(msg: u32) -> bool {
     matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
 }
 
-pub unsafe extern "system" fn low_level_mouse_proc(
+pub(crate) unsafe extern "system" fn low_level_mouse_proc(
     code: i32,
     wparam: WPARAM,
     lparam: LPARAM,

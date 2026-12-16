@@ -16,6 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::channel::HookEvent;
+use crate::game_mode::GameKeyDecision;
 use crate::injector;
 use crate::state::{
     FOCUS_FLAG_CLIPBOARD_FALLBACK, FOCUS_FLAG_OMNIBOX, FOCUS_FLAG_PACED_INJECTION,
@@ -230,7 +231,7 @@ fn is_capslock_on() -> bool {
     unsafe { (GetKeyState(VK_CAPITAL as i32) as u16 & 0x0001) != 0 }
 }
 
-pub unsafe extern "system" fn low_level_keyboard_proc(
+pub(crate) unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
     wparam: WPARAM,
     lparam: LPARAM,
@@ -252,7 +253,6 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
     }
 
     let vk = kb.vkCode as u16;
-    let modifiers = read_modifiers(kb.flags);
     let caps_on = if is_key_down { is_capslock_on() } else { false };
     let mouse_dirty = take_mouse_buffer_dirty();
 
@@ -260,6 +260,9 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
         if mouse_dirty {
             ctx.engine.reset();
             ctx.hotkey_tracker.reset();
+        }
+        if let Some(enabled) = ctx.sync_game_mode_if_needed() {
+            ctx.events.emit(HookEvent::GameModeSwitched { enabled });
         }
 
         let hold_vk = ctx.shared.hold_bypass_vk();
@@ -277,6 +280,25 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
             // nuốt phím right alt khi dùng làm hold-to-bypass để không kích hoạt thanh menu alt của windows
             return hold_vk == VK_RMENU;
         }
+        // tự phục hồi nếu sự kiện nhả phím hold-bypass bị mất khi chuyển cửa sổ uac hoặc khóa màn hình
+        if ctx.hold_bypass_active
+            && (hold_vk == 0 || unsafe { (GetAsyncKeyState(hold_vk as i32) as u16 & 0x8000) == 0 })
+        {
+            ctx.hold_bypass_active = false;
+        }
+
+        // bỏ qua truy vấn getasynckeystate khi nhả phím chữ thông thường và không kẹt bộ đếm tổ hợp
+        if !is_key_down
+            && modifier_bit_for_vk(vk) == 0
+            && !ctx.hotkey_tracker.armed
+            && !ctx.hotkey_tracker.tainted
+            && ctx.hotkey_tracker.triggered_vk != vk
+        {
+            let _ = ctx.game_chat.handle_key(vk, 0, false);
+            return false;
+        }
+
+        let modifiers = read_modifiers(kb.flags);
 
         if is_key_down
             && vk == VK_F6
@@ -299,12 +321,31 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
                 update_hotkey_state(hotkey, vk, is_key_down, modifiers, &mut ctx.hotkey_tracker);
             if toggled {
                 let enabled = ctx.shared.toggle_enabled();
+                ctx.game_chat.on_manual_toggle(enabled);
                 let (updated_cfg, _) = ctx.shared.load_config();
                 ctx.engine.set_config(updated_cfg);
                 ctx.engine.reset();
                 ctx.events.emit(HookEvent::LanguageToggled { enabled });
                 return eat_hotkey;
             }
+        }
+
+        match ctx.game_chat.handle_key(vk, modifiers, is_key_down) {
+            GameKeyDecision::StartChat => {
+                ctx.engine.reset();
+                ctx.shared.set_enabled(true);
+                ctx.events
+                    .emit(HookEvent::GameModeSwitched { enabled: true });
+                return false;
+            }
+            GameKeyDecision::StopChat => {
+                ctx.engine.reset();
+                ctx.shared.set_enabled(false);
+                ctx.events
+                    .emit(HookEvent::GameModeSwitched { enabled: false });
+                return false;
+            }
+            GameKeyDecision::NoChange => {}
         }
 
         if !is_key_down || !cfg.enabled || ctx.hold_bypass_active || ctx.shared.is_force_bypass() {
@@ -341,6 +382,7 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
                     paced,
                     clipboard_fallback,
                     restore_delay_ms,
+                    modifiers != 0,
                 );
                 return vk == VK_TAB;
             }
@@ -355,12 +397,12 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
             MappedKey::Engine(event) => match ctx.engine.process_key(event) {
                 KeyAction::PassThrough | KeyAction::Reset => false,
                 KeyAction::Commit { backspaces, text } => {
-                    ctx.refresh_foreground_if_needed();
                     let focus_flags = ctx.shared.focus_flags();
                     // khi uia đã sẵn sàng chỉ bật fix omnibox đúng lúc con trỏ nằm trong thanh địa chỉ
                     let browser_safe = if (focus_flags & FOCUS_FLAG_UIA_READY) != 0 {
                         (focus_flags & FOCUS_FLAG_OMNIBOX) != 0
                     } else {
+                        ctx.refresh_foreground_if_needed();
                         ctx.is_browser_window
                     };
                     let paced = (focus_flags & FOCUS_FLAG_PACED_INJECTION) != 0;
@@ -373,6 +415,7 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
                         paced,
                         clipboard_fallback,
                         restore_delay_ms,
+                        modifiers != 0,
                     );
                     true
                 }
