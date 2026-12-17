@@ -88,9 +88,12 @@ pub(crate) fn map_vk_to_key(vk: u16, modifiers: u8, caps_on: bool) -> MappedKey 
             | VK_RETURN
             | VK_DELETE
             | VK_INSERT
-            | VK_SPACE
     ) {
         return MappedKey::ResetAndPass;
+    }
+
+    if vk == VK_SPACE {
+        return MappedKey::Engine(KeyEvent::WordBreak);
     }
 
     if vk == VK_BACK {

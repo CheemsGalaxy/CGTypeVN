@@ -37,7 +37,7 @@ Default hotkeys:
 
 ### Install and build
 
-Download `CGTypeVN-0.1.0-Setup.exe` from the Releases page to install on 64-bit Windows. Existing `config.toml` and `whitelist.txt` files are kept during upgrades.
+Download `CGTypeVN-0.1.1-Setup.exe` from the Releases page to install on 64-bit Windows. Existing `config.toml` and `whitelist.txt` files are kept during upgrades.
 
 Building from source requires the Windows MSVC Rust toolchain:
 
@@ -87,7 +87,7 @@ Phím tắt mặc định:
 
 ### Cài đặt và biên dịch
 
-Tải `CGTypeVN-0.1.0-Setup.exe` ở mục Releases để cài trên Windows 64-bit. Khi cài đè phiên bản mới, bộ cài giữ nguyên `config.toml` và `whitelist.txt` hiện có.
+Tải `CGTypeVN-0.1.1-Setup.exe` ở mục Releases để cài trên Windows 64-bit. Khi cài đè phiên bản mới, bộ cài giữ nguyên `config.toml` và `whitelist.txt` hiện có.
 
 Để biên dịch từ mã nguồn, máy cần bộ công cụ Rust bản Windows MSVC:
 

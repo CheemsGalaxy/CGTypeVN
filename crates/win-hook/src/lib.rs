@@ -30,7 +30,7 @@ mod tests {
     use vi_engine::{EngineConfig, InputMethod, KeyEvent, ToneRule};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_HOME,
-        VK_LCONTROL, VK_LEFT, VK_LSHIFT, VK_RETURN, VK_SHIFT, VK_TAB,
+        VK_LCONTROL, VK_LEFT, VK_LSHIFT, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         LLKHF_INJECTED, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN,
@@ -140,6 +140,10 @@ mod tests {
         assert_eq!(map_vk_to_key(VK_HOME, 0, false), MappedKey::ResetAndPass);
         assert_eq!(map_vk_to_key(VK_TAB, 0, false), MappedKey::ResetAndPass);
         assert_eq!(map_vk_to_key(VK_RETURN, 0, false), MappedKey::ResetAndPass);
+        assert_eq!(
+            map_vk_to_key(VK_SPACE, 0, false),
+            MappedKey::Engine(KeyEvent::WordBreak)
+        );
         assert_eq!(
             map_vk_to_key(0x43, ToggleHotkey::MOD_CTRL, false),
             MappedKey::ResetAndPass
@@ -391,8 +395,8 @@ mod tests {
         use core::ptr;
         use windows_sys::Win32::Foundation::GlobalFree;
         use windows_sys::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
-            RegisterClipboardFormatW, SetClipboardData,
+            CloseClipboard, EmptyClipboard, GetClipboardData, RegisterClipboardFormatW,
+            SetClipboardData,
         };
         use windows_sys::Win32::System::Memory::{
             GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -403,14 +407,27 @@ mod tests {
         let fmt_name: Vec<u16> = "CGTypeVN_TestCustomFmt\0".encode_utf16().collect();
         let custom_fmt = unsafe { RegisterClipboardFormatW(fmt_name.as_ptr()) };
         assert_ne!(custom_fmt, 0);
+        let orig_utf16: [u16; 5] = ['o' as u16, 'r' as u16, 'i' as u16, 'g' as u16, 0];
         let custom_payload = b"custom-meta-123";
 
-        // nạp dữ liệu gốc đa định dạng (utf-16 + custom format) để kiểm tra snapshot và khôi phục
-        assert!(crate::clipboard_inject::write_unicode_to_clipboard(&[
-            'o', 'r', 'i', 'g'
-        ]));
+        // nạp đồng thời utf-16 và custom format trong một lần EmptyClipboard để không mất quyền sở hữu clipboard
+        assert!(crate::clipboard_inject::open_clipboard_with_retry());
         unsafe {
-            assert_ne!(OpenClipboard(ptr::null_mut()), 0);
+            assert_ne!(EmptyClipboard(), 0);
+
+            let h_uni = GlobalAlloc(GMEM_MOVEABLE, core::mem::size_of_val(&orig_utf16));
+            assert!(!h_uni.is_null());
+            let dst_uni = GlobalLock(h_uni) as *mut u16;
+            assert!(!dst_uni.is_null());
+            ptr::copy_nonoverlapping(orig_utf16.as_ptr(), dst_uni, orig_utf16.len());
+            GlobalUnlock(h_uni);
+            if SetClipboardData(13, h_uni).is_null() {
+                GlobalFree(h_uni);
+                CloseClipboard();
+                crate::clipboard_inject::restore_clipboard(user_original);
+                panic!("failed to set unicode clipboard format");
+            }
+
             let hmem = GlobalAlloc(GMEM_MOVEABLE, custom_payload.len());
             assert!(!hmem.is_null());
             let dst = GlobalLock(hmem) as *mut u8;
@@ -427,18 +444,19 @@ mod tests {
         }
 
         let snap = crate::clipboard_inject::snapshot_clipboard();
+        assert!(snap.captured);
         assert!(crate::clipboard_inject::write_unicode_to_clipboard(&['ử']));
 
+        assert!(crate::clipboard_inject::open_clipboard_with_retry());
         unsafe {
-            assert_ne!(OpenClipboard(ptr::null_mut()), 0);
             assert!(GetClipboardData(custom_fmt).is_null());
             CloseClipboard();
         }
 
         crate::clipboard_inject::restore_clipboard(snap);
 
+        assert!(crate::clipboard_inject::open_clipboard_with_retry());
         unsafe {
-            assert_ne!(OpenClipboard(ptr::null_mut()), 0);
             let h_uni = GetClipboardData(13);
             assert!(!h_uni.is_null());
             let ptr_uni = GlobalLock(h_uni) as *const u16;

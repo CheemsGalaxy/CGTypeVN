@@ -1,11 +1,12 @@
 use core::mem::{size_of, zeroed};
 use core::ptr;
+use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::GlobalFree;
+use windows_sys::Win32::Foundation::{GlobalFree, HWND};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
     SetClipboardData,
@@ -14,6 +15,7 @@ use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput, VK_LCONTROL};
+use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 
 use crate::injector::{
     InjectGuard, make_vk_input, send_replacement_with_mods, snapshot_held_modifiers,
@@ -22,7 +24,7 @@ use crate::injector::{
 const CF_UNICODETEXT: u32 = 13;
 const VK_V: u16 = 0x56;
 const MAX_SNAPSHOT_FORMAT_BYTES: usize = 32 * 1024 * 1024;
-const OPEN_CLIPBOARD_RETRIES: usize = 5;
+const OPEN_CLIPBOARD_RETRIES: usize = 25;
 
 #[derive(Clone, Copy)]
 struct ClipboardJob {
@@ -35,6 +37,7 @@ struct ClipboardJob {
 
 pub(crate) struct ClipboardSnapshot {
     formats: Vec<(u32, Box<[u8]>)>,
+    pub(crate) captured: bool,
 }
 
 static CLIPBOARD_SENDER: OnceLock<SyncSender<ClipboardJob>> = OnceLock::new();
@@ -187,13 +190,63 @@ fn is_non_hglobal_gdi_format(fmt: u32) -> bool {
     matches!(fmt, 2 | 3 | 9 | 14 | 0x0080 | 0x0082 | 0x0083 | 0x008E)
 }
 
-fn open_clipboard_with_retry() -> bool {
+struct ClipboardOwnerWindow(HWND);
+
+impl Drop for ClipboardOwnerWindow {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+}
+
+thread_local! {
+    static CLIPBOARD_OWNER: RefCell<Option<ClipboardOwnerWindow>> = const { RefCell::new(None) };
+}
+
+fn clipboard_owner_hwnd() -> HWND {
+    CLIPBOARD_OWNER.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(owner) = guard.as_ref() {
+                return owner.0;
+            }
+            // truyền hwnd message-only thật để SetClipboardData không bị lỗi sau EmptyClipboard
+            const STATIC_CLASS: [u16; 7] = [
+                'S' as u16, 'T' as u16, 'A' as u16, 'T' as u16, 'I' as u16, 'C' as u16, 0,
+            ];
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    STATIC_CLASS.as_ptr(),
+                    ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            };
+            if !hwnd.is_null() {
+                *guard = Some(ClipboardOwnerWindow(hwnd));
+                return hwnd;
+            }
+        }
+        ptr::null_mut()
+    })
+}
+
+pub(crate) fn open_clipboard_with_retry() -> bool {
+    let owner = clipboard_owner_hwnd();
     for attempt in 0..OPEN_CLIPBOARD_RETRIES {
-        if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+        if unsafe { OpenClipboard(owner) } != 0 {
             return true;
         }
         if attempt + 1 < OPEN_CLIPBOARD_RETRIES {
-            thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(2));
         }
     }
     false
@@ -202,7 +255,10 @@ fn open_clipboard_with_retry() -> bool {
 pub(crate) fn snapshot_clipboard() -> ClipboardSnapshot {
     let mut formats = Vec::new();
     if !open_clipboard_with_retry() {
-        return ClipboardSnapshot { formats };
+        return ClipboardSnapshot {
+            formats,
+            captured: false,
+        };
     }
 
     let mut fmt = 0u32;
@@ -234,7 +290,10 @@ pub(crate) fn snapshot_clipboard() -> ClipboardSnapshot {
     }
 
     unsafe { CloseClipboard() };
-    ClipboardSnapshot { formats }
+    ClipboardSnapshot {
+        formats,
+        captured: true,
+    }
 }
 
 pub(crate) fn write_unicode_to_clipboard(text: &[char]) -> bool {
@@ -297,7 +356,7 @@ pub(crate) fn write_unicode_to_clipboard(text: &[char]) -> bool {
 }
 
 pub(crate) fn restore_clipboard(snapshot: ClipboardSnapshot) {
-    if !open_clipboard_with_retry() {
+    if !snapshot.captured || !open_clipboard_with_retry() {
         return;
     }
 

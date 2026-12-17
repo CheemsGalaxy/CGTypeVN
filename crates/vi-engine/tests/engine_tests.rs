@@ -437,3 +437,139 @@ fn typo_correction_with_backspace() {
     sim2.feed(KeyEvent::Char('m'));
     assert_eq!(sim2.text(), "toàm");
 }
+
+#[test]
+fn preserves_dd_shorthand_repeated_chars_and_missing_rhymes() {
+    assert_eq!(type_telex("ddc"), "đc");
+    assert_eq!(type_telex("ddt"), "đt");
+    assert_eq!(type_telex("ddk"), "đk");
+    assert_eq!(type_telex("ddm"), "đm");
+    assert_eq!(type_telex("ddg"), "đg");
+    assert_eq!(type_telex("DDc"), "Đc");
+    assert_eq!(type_telex("DDawk"), "Đăk");
+    assert_eq!(type_telex("DDawsk"), "Đắk");
+
+    assert_eq!(type_telex("khoongg"), "khôngg");
+    assert_eq!(type_telex("tieengsg"), "tiếngg");
+    assert_eq!(type_telex("ddangg"), "đangg");
+    assert_eq!(type_telex("banjn"), "bạnn");
+    assert_eq!(type_telex("chaofo"), "chàoo");
+    assert_eq!(type_telex("vieetjt"), "việtt");
+
+    assert_eq!(type_telex("quyuj"), "quỵu");
+    assert_eq!(type_telex("quyju"), "quỵu");
+    assert_eq!(type_telex("khuayas"), "khuấy");
+    assert_eq!(type_telex("khuaays"), "khuấy");
+
+    let no_spell = EngineConfig {
+        spell_check: false,
+        ..EngineConfig::default()
+    };
+    let mut sim = ScreenSim::new(no_spell);
+    sim.type_str("mafk");
+    assert_eq!(sim.text(), "màk");
+    sim.feed(KeyEvent::WordBreak);
+    sim.type_str("ook");
+    assert_eq!(sim.text(), "màk ôk");
+}
+
+#[test]
+fn backspace_recovers_from_raw_mode_medial_and_word_break() {
+    // 1. khôi phục từ raw_mode sau chữ viết tắt hoặc sai vần
+    let mut s1 = ScreenSim::new(EngineConfig::default());
+    s1.type_str("ddc");
+    assert_eq!(s1.text(), "đc");
+    s1.feed(KeyEvent::Backspace);
+    s1.type_str("ang");
+    assert_eq!(s1.text(), "đang");
+
+    let mut s2 = ScreenSim::new(EngineConfig::default());
+    s2.type_str("ko");
+    assert_eq!(s2.text(), "ko");
+    s2.feed(KeyEvent::Backspace);
+    s2.type_str("eeu");
+    assert_eq!(s2.text(), "kêu");
+
+    let mut s3 = ScreenSim::new(EngineConfig::default());
+    s3.type_str("ass");
+    assert_eq!(s3.text(), "as");
+    s3.feed(KeyEvent::Backspace);
+    s3.feed(KeyEvent::Char('s'));
+    assert_eq!(s3.text(), "á");
+
+    let mut s4 = ScreenSim::new(EngineConfig::default());
+    s4.type_str("khoongg");
+    assert_eq!(s4.text(), "khôngg");
+    s4.feed(KeyEvent::Backspace);
+    s4.feed(KeyEvent::Backspace);
+    s4.feed(KeyEvent::Char('s'));
+    assert_eq!(s4.text(), "khốn");
+
+    let mut s5 = ScreenSim::new(EngineConfig::default());
+    s5.type_str("vieetj");
+    assert_eq!(s5.text(), "việt");
+    s5.feed(KeyEvent::Backspace);
+    s5.feed(KeyEvent::Char('k'));
+    assert_eq!(s5.text(), "việk");
+    s5.feed(KeyEvent::Backspace);
+    s5.feed(KeyEvent::Char('c'));
+    assert_eq!(s5.text(), "việc");
+
+    // 2. xóa qua âm đệm o/u phải hạ về âm chính o/u để gõ tiếp dấu bình thường
+    let mut m1 = ScreenSim::new(EngineConfig::default());
+    m1.type_str("toanf");
+    m1.feed(KeyEvent::Backspace);
+    m1.feed(KeyEvent::Backspace);
+    m1.feed(KeyEvent::Char('o'));
+    assert_eq!(m1.text(), "tô");
+
+    let mut m2 = ScreenSim::new(EngineConfig::default());
+    m2.type_str("toanf");
+    m2.feed(KeyEvent::Backspace);
+    m2.feed(KeyEvent::Backspace);
+    m2.feed(KeyEvent::Char('e'));
+    m2.feed(KeyEvent::Char('f'));
+    assert_eq!(m2.text(), "toè");
+
+    let mut m3 = ScreenSim::new(EngineConfig::default());
+    m3.type_str("tuanaf");
+    m3.feed(KeyEvent::Backspace);
+    m3.feed(KeyEvent::Backspace);
+    m3.type_str("wf");
+    assert_eq!(m3.text(), "từ");
+
+    let mut m4 = ScreenSim::new(EngineConfig::default());
+    m4.type_str("nguyeenx");
+    m4.feed(KeyEvent::Backspace);
+    m4.feed(KeyEvent::Backspace);
+    m4.feed(KeyEvent::Backspace);
+    m4.feed(KeyEvent::Char('w'));
+    assert_eq!(m4.text(), "ngư");
+    m4.feed(KeyEvent::Char('x'));
+    assert_eq!(m4.text(), "ngữ");
+
+    // 3. xóa lùi qua dấu cách quay lại sửa dấu ở từ trước
+    let mut wb1 = ScreenSim::new(EngineConfig::default());
+    wb1.type_str("xin chaof ");
+    assert_eq!(wb1.text(), "xin chào ");
+    wb1.feed(KeyEvent::Backspace);
+    wb1.feed(KeyEvent::Backspace);
+    wb1.type_str("os");
+    assert_eq!(wb1.text(), "xin cháo");
+
+    let mut wb2 = ScreenSim::new(EngineConfig::default());
+    wb2.type_str("tieengs ");
+    assert_eq!(wb2.text(), "tiếng ");
+    wb2.feed(KeyEvent::Backspace);
+    wb2.feed(KeyEvent::Backspace);
+    wb2.feed(KeyEvent::Backspace);
+    wb2.type_str("nf");
+    assert_eq!(wb2.text(), "tiền");
+
+    let mut wb3 = ScreenSim::new(EngineConfig::default());
+    wb3.type_str("a  ");
+    wb3.feed(KeyEvent::Backspace);
+    wb3.feed(KeyEvent::Backspace);
+    wb3.feed(KeyEvent::Char('s'));
+    assert_eq!(wb3.text(), "á");
+}

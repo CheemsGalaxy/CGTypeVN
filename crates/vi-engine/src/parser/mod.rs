@@ -107,7 +107,7 @@ pub(crate) fn apply_circumflex_a(syllable: &mut Syllable, config: &EngineConfig)
     }
 
     match (syllable.medial, syllable.nucleus) {
-        (Medial::None, Nucleus::A | Nucleus::Aw) => {
+        (Medial::None, Nucleus::A | Nucleus::Aw) | (Medial::U, Nucleus::A | Nucleus::Aw) => {
             syllable.nucleus = Nucleus::Aa;
             ModifyOutcome::Applied
         }
@@ -124,11 +124,15 @@ pub(crate) fn apply_circumflex_a(syllable: &mut Syllable, config: &EngineConfig)
             ModifyOutcome::Applied
         }
         (Medial::U, Nucleus::Aa) => {
-            syllable.medial = Medial::None;
-            syllable.nucleus = Nucleus::Ua;
-            syllable.case.nucleus[1] = syllable.case.nucleus[0];
-            syllable.case.nucleus[0] = syllable.case.medial;
-            syllable.case.medial = false;
+            if matches!(syllable.final_consonant, FinalConsonant::None) {
+                syllable.medial = Medial::None;
+                syllable.nucleus = Nucleus::Ua;
+                syllable.case.nucleus[1] = syllable.case.nucleus[0];
+                syllable.case.nucleus[0] = syllable.case.medial;
+                syllable.case.medial = false;
+            } else {
+                syllable.nucleus = Nucleus::A;
+            }
             ModifyOutcome::Undone
         }
         _ => ModifyOutcome::NotApplicable,
@@ -557,6 +561,27 @@ fn append_vowel(
             syllable.case.final_consonant[0] = upper;
             true
         }
+        (Medial::None, Nucleus::Ua, 'y') => {
+            // tách ua thành đệm u + âm chính a để nhận bán nguyên âm cuối y trong khuây/khuấy
+            syllable.medial = Medial::U;
+            syllable.nucleus = Nucleus::A;
+            syllable.case.medial = syllable.case.nucleus[0];
+            syllable.case.nucleus[0] = syllable.case.nucleus[1];
+            syllable.case.nucleus[1] = false;
+            syllable.final_consonant = FinalConsonant::Y;
+            syllable.case.final_consonant[0] = upper;
+            true
+        }
+        (Medial::None, Nucleus::Ua, 'i') => {
+            syllable.medial = Medial::U;
+            syllable.nucleus = Nucleus::A;
+            syllable.case.medial = syllable.case.nucleus[0];
+            syllable.case.nucleus[0] = syllable.case.nucleus[1];
+            syllable.case.nucleus[1] = false;
+            syllable.final_consonant = FinalConsonant::I;
+            syllable.case.final_consonant[0] = upper;
+            true
+        }
         (Medial::None, Nucleus::U, 'a') => {
             syllable.nucleus = Nucleus::Ua;
             syllable.case.nucleus[1] = upper;
@@ -679,7 +704,7 @@ fn append_vowel(
             syllable.case.nucleus[1] = upper;
             true
         }
-        (Medial::U, Nucleus::Y, 'u') => {
+        (_, Nucleus::Y, 'u') => {
             syllable.final_consonant = FinalConsonant::U;
             syllable.case.final_consonant[0] = upper;
             true
