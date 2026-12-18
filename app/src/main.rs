@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_switch;
 mod tray;
 
 use core::mem::zeroed;
@@ -7,7 +8,7 @@ use core::ptr;
 use std::cell::RefCell;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::thread;
 use std::time::Duration;
@@ -23,24 +24,28 @@ use app_config::{
 };
 use vi_engine::InputMethod;
 use win_hook::{
-    ContextPolicy, FocusRule, LocalHookGuard, SharedState, UiaMonitorHandle,
-    notify_manual_toggle_on_current_thread, reset_current_thread_engine,
-    sync_game_mode_on_current_thread,
+    ActiveGameKeys, ContextPolicy, FOCUS_FLAG_CLIPBOARD_FALLBACK, FOCUS_FLAG_OMNIBOX,
+    FOCUS_FLAG_PACED_INJECTION, FOCUS_FLAG_UIA_READY, FocusRule, LocalHookGuard, SharedState,
+    UiaMonitorHandle, is_ignored_shell_window, notify_manual_toggle_on_current_thread,
+    reset_current_thread_engine, sync_game_mode_on_current_thread, wildcard_match_ci,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::NIN_SELECT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetTimer, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KillTimer, MSG, MSGFLT_ALLOW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer,
+    TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
+use crate::app_switch::{ProcessExeCache, SmartSwitchTracker, is_ignored_self_exe};
 use crate::tray::{
     CMD_CHARSET_TCVN3, CMD_CHARSET_UNICODE, CMD_CHARSET_VNI_WIN, CMD_CLIPBOARD_CASE,
     CMD_CLIPBOARD_CONVERT, CMD_METHOD_TELEX, CMD_METHOD_VNI, CMD_OPEN_SETTINGS, CMD_QUIT,
-    CMD_TOGGLE_ADMIN, CMD_TOGGLE_CLIPBOARD_FALLBACK, CMD_TOGGLE_VI, TrayHandles, Win32Tray,
+    CMD_TOGGLE_ADMIN, CMD_TOGGLE_CLIPBOARD_FALLBACK, CMD_TOGGLE_SMART_SWITCH, CMD_TOGGLE_VI,
+    TraySyncTarget, Win32Tray,
 };
 
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\CGTypeVN_SingleInstance";
@@ -51,17 +56,47 @@ const WM_APP_LANGUAGE_TOGGLED: u32 = WM_APP + 21;
 const WM_APP_CONFIG_READY: u32 = WM_APP + 22;
 const WM_APP_POST_STARTUP_TRIM: u32 = WM_APP + 24;
 const WM_APP_CLIPBOARD_CONVERT: u32 = WM_APP + 25;
-const WM_APP_GAME_FOCUS_CHANGED: u32 = WM_APP + 26;
+const WM_APP_FOREGROUND_CHANGED: u32 = WM_APP + 26;
 const TIMER_HOOK_WATCHDOG: usize = 1;
 const HOOK_WATCHDOG_INTERVAL_MS: u32 = 300_000;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
+const TRAY_PACK_ENABLED: u8 = 1 << 0;
+const TRAY_PACK_VNI: u8 = 1 << 1;
+const TRAY_PACK_VALID: u8 = 1 << 7;
+
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static DAEMON_HWND: AtomicUsize = AtomicUsize::new(0);
+
+const fn pack_tray_visual(enabled: bool, method: InputMethod) -> u8 {
+    let mut bits = TRAY_PACK_VALID;
+    if enabled {
+        bits |= TRAY_PACK_ENABLED;
+    }
+    if matches!(method, InputMethod::Vni) {
+        bits |= TRAY_PACK_VNI;
+    }
+    bits
+}
+
+const fn unpack_tray_visual(bits: u8) -> Option<(bool, InputMethod)> {
+    if (bits & TRAY_PACK_VALID) == 0 {
+        return None;
+    }
+    let enabled = (bits & TRAY_PACK_ENABLED) != 0;
+    let method = if (bits & TRAY_PACK_VNI) != 0 {
+        InputMethod::Vni
+    } else {
+        InputMethod::Telex
+    };
+    Some((enabled, method))
+}
 
 enum WorkerTask {
     SaveConfig(AppConfig),
     ReloadConfig,
+    SyncTray,
     ConvertClipboard(ClipboardAction),
     LaunchSettings { restart: bool },
     SyncAutostart { elevated: bool },
@@ -78,6 +113,16 @@ struct DaemonState {
     worker_tx: SyncSender<WorkerTask>,
     reloaded_slot: Arc<std::sync::Mutex<Option<(AppConfig, Whitelist)>>>,
     instance_guard: Option<SingleInstanceGuard>,
+    proc_cache: ProcessExeCache,
+    switch_tracker: SmartSwitchTracker,
+    last_fg_hwnd: Option<usize>,
+    last_game_focus: Option<(usize, ActiveGameKeys)>,
+    active_input_method_override: Option<InputMethod>,
+    active_charset_override: Option<Charset>,
+    app_modes_dirty: bool,
+    last_tray_visual: Option<(bool, InputMethod)>,
+    desired_tray: Arc<AtomicU8>,
+    tray_alive: Arc<AtomicBool>,
 }
 
 fn build_context_policy(cfg: &AppConfig) -> ContextPolicy {
@@ -102,9 +147,16 @@ fn build_context_policy(cfg: &AppConfig) -> ContextPolicy {
 }
 
 impl DaemonState {
+    fn effective_input_method(&self) -> InputMethod {
+        self.active_input_method_override
+            .unwrap_or(self.cfg.engine.input_method)
+    }
+
     fn sync_shared(&self) {
+        let mut engine = self.cfg.engine;
+        engine.input_method = self.effective_input_method();
         self.shared.store_full_config(
-            self.cfg.engine,
+            engine,
             self.cfg.hotkey,
             self.cfg.macro_enabled,
             self.cfg.trigger_on_tab_only,
@@ -114,13 +166,147 @@ impl DaemonState {
             .set_clipboard_restore_delay_ms(self.cfg.clipboard_restore_delay_ms);
     }
 
-    fn commit_from_daemon(&self) -> (TrayHandles, AppConfig) {
+    fn commit_from_daemon(&mut self) {
         self.sync_shared();
         reset_current_thread_engine();
+        self.app_modes_dirty = false;
         let _ = self
             .worker_tx
             .try_send(WorkerTask::SaveConfig(self.cfg.clone()));
-        (self.tray.handles(), self.cfg.clone())
+        self.sync_tray_async();
+    }
+
+    fn sync_tray_async(&mut self) {
+        let visual = (self.cfg.engine.enabled, self.effective_input_method());
+        if self.last_tray_visual == Some(visual) {
+            return;
+        }
+        self.last_tray_visual = Some(visual);
+        self.desired_tray
+            .store(pack_tray_visual(visual.0, visual.1), Ordering::Release);
+        let _ = self.worker_tx.try_send(WorkerTask::SyncTray);
+    }
+
+    fn refresh_foreground_now(&mut self) {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == 0 || pid == std::process::id() || is_ignored_shell_window(hwnd) {
+            return;
+        }
+        self.handle_foreground_hwnd(hwnd, pid);
+    }
+
+    fn handle_foreground_hwnd(&mut self, hwnd: HWND, pid: u32) {
+        let hwnd_changed = self.last_fg_hwnd != Some(hwnd as usize);
+        let Some((exe_path_lower, exe_name_lower)) = self.proc_cache.resolve(hwnd, pid) else {
+            return;
+        };
+        if is_ignored_self_exe(exe_name_lower) {
+            return;
+        }
+        if hwnd_changed {
+            self.last_fg_hwnd = Some(hwnd as usize);
+            self.shared.set_force_bypass(false);
+        }
+
+        // giữ cờ uia ready để hook biết bộ đệm omnibox do uia quản lý, đồng thời cập nhật tức thì cờ paced/clipboard
+        let prev_flags = self.shared.focus_flags();
+        let mut flags = prev_flags & FOCUS_FLAG_UIA_READY;
+        if !hwnd_changed {
+            flags |= prev_flags & FOCUS_FLAG_OMNIBOX;
+        }
+        if self
+            .cfg
+            .paced_apps
+            .iter()
+            .any(|app| wildcard_match_ci(app, exe_name_lower))
+        {
+            flags |= FOCUS_FLAG_PACED_INJECTION;
+        }
+        if self.cfg.clipboard_fallback_enabled
+            && self
+                .cfg
+                .clipboard_fallback_apps
+                .iter()
+                .any(|app| wildcard_match_ci(app, exe_name_lower))
+        {
+            flags |= FOCUS_FLAG_CLIPBOARD_FALLBACK;
+        }
+        self.shared.set_focus_flags(flags);
+
+        let next_keys = match self
+            .cfg
+            .game_profiles
+            .iter()
+            .find(|p| p.matches_process(exe_path_lower, exe_name_lower))
+        {
+            Some(profile) => ActiveGameKeys::from_profile(profile, 0),
+            None => ActiveGameKeys::default(),
+        };
+
+        let departing_enabled = self.cfg.engine.enabled;
+        let next_focus = (hwnd as usize, next_keys);
+        let game_transition = if self.last_game_focus.as_ref() != Some(&next_focus) {
+            self.last_game_focus = Some(next_focus);
+            self.shared.update_active_game(next_keys);
+            sync_game_mode_on_current_thread()
+        } else {
+            None
+        };
+
+        let outcome = self.switch_tracker.on_process_focus(
+            &mut self.cfg,
+            departing_enabled,
+            exe_name_lower,
+            exe_path_lower,
+            next_keys.active,
+            game_transition,
+        );
+        if outcome.modes_dirty {
+            self.app_modes_dirty = true;
+        }
+        let override_changed = outcome.input_method_override != self.active_input_method_override
+            || outcome.charset_override != self.active_charset_override;
+        if override_changed {
+            self.active_input_method_override = outcome.input_method_override;
+            self.active_charset_override = outcome.charset_override;
+            self.sync_shared();
+            reset_current_thread_engine();
+        }
+        if let Some(next_enabled) = outcome.new_enabled {
+            self.cfg.engine.enabled = next_enabled;
+            self.shared.set_enabled(next_enabled);
+            reset_current_thread_engine();
+        }
+        self.sync_tray_async();
+    }
+}
+
+fn on_foreground_window_changed(hwnd_raw: usize) {
+    let hwnd = hwnd_raw as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 || pid == std::process::id() || is_ignored_shell_window(hwnd) {
+        return;
+    }
+    if with_daemon(|state| {
+        state.handle_foreground_hwnd(hwnd, pid);
+    })
+    .is_none()
+    {
+        let daemon_hwnd = DAEMON_HWND.load(Ordering::Acquire);
+        if daemon_hwnd != 0 {
+            unsafe {
+                PostMessageW(daemon_hwnd as HWND, WM_APP_FOREGROUND_CHANGED, hwnd_raw, 0);
+            }
+        }
     }
 }
 
@@ -244,12 +430,22 @@ fn main() {
     let Some(hwnd) = create_daemon_window() else {
         return;
     };
+    DAEMON_HWND.store(hwnd as usize, Ordering::Release);
     TASKBAR_CREATED_MSG.store(register_taskbar_created_msg(), Ordering::Release);
 
     let Some(tray) = Win32Tray::create(hwnd, WM_APP_TRAYICON, &cfg) else {
+        DAEMON_HWND.store(0, Ordering::Release);
         unsafe { DestroyWindow(hwnd) };
         return;
     };
+
+    let tray_target: TraySyncTarget = tray.handles().sync_target();
+    let initial_visual = (cfg.engine.enabled, cfg.engine.input_method);
+    let desired_tray = Arc::new(AtomicU8::new(pack_tray_visual(
+        initial_visual.0,
+        initial_visual.1,
+    )));
+    let tray_alive = Arc::new(AtomicBool::new(true));
 
     let shared = Arc::new(SharedState::new(cfg.engine, cfg.hotkey));
     shared.store_full_config(
@@ -267,20 +463,18 @@ fn main() {
         WM_APP_LANGUAGE_TOGGLED,
         WM_APP_CLIPBOARD_CONVERT,
         Some(expand_macro_on_hook),
+        Some(on_foreground_window_changed),
         Some(check_whitelist_on_hook),
         true,
     );
-    let uia = UiaMonitorHandle::start_with_notify(
-        Arc::clone(&shared),
-        build_context_policy(&cfg),
-        hwnd as usize,
-        WM_APP_GAME_FOCUS_CHANGED,
-    );
+    let uia = UiaMonitorHandle::start(Arc::clone(&shared), build_context_policy(&cfg));
 
     let reloaded_slot = Arc::new(std::sync::Mutex::new(None));
-    let (worker_tx, worker_rx) = sync_channel::<WorkerTask>(8);
+    let (worker_tx, worker_rx) = sync_channel::<WorkerTask>(16);
     let worker_hwnd = hwnd as usize;
     let worker_reloaded = Arc::clone(&reloaded_slot);
+    let worker_desired_tray = Arc::clone(&desired_tray);
+    let worker_tray_alive = Arc::clone(&tray_alive);
 
     let worker_handle = thread::Builder::new()
         .name("cgtype-worker".to_string())
@@ -297,6 +491,14 @@ fn main() {
                         reload_config_and_notify(worker_hwnd, &worker_reloaded);
                         last_cfg_mtime = config_mtime();
                         last_wl_mtime = whitelist_mtime();
+                    }
+                    Ok(WorkerTask::SyncTray) => {
+                        if worker_tray_alive.load(Ordering::Acquire)
+                            && let Some((enabled, method)) =
+                                unpack_tray_visual(worker_desired_tray.load(Ordering::Acquire))
+                        {
+                            tray_target.sync_state(enabled, method);
+                        }
                     }
                     Ok(WorkerTask::ConvertClipboard(action)) => {
                         let _ = convert_clipboard_preserving_rich_text(action);
@@ -325,6 +527,8 @@ fn main() {
         });
 
     let Ok(worker_handle) = worker_handle else {
+        tray_alive.store(false, Ordering::Release);
+        DAEMON_HWND.store(0, Ordering::Release);
         unsafe { DestroyWindow(hwnd) };
         return;
     };
@@ -340,7 +544,21 @@ fn main() {
             worker_tx: worker_tx.clone(),
             reloaded_slot,
             instance_guard,
+            proc_cache: ProcessExeCache::default(),
+            switch_tracker: SmartSwitchTracker::default(),
+            last_fg_hwnd: None,
+            last_game_focus: None,
+            active_input_method_override: None,
+            active_charset_override: None,
+            app_modes_dirty: false,
+            last_tray_visual: Some(initial_visual),
+            desired_tray,
+            tray_alive,
         });
+    });
+
+    let _ = with_daemon(|state| {
+        state.refresh_foreground_now();
     });
 
     if sync_autostart {
@@ -383,13 +601,28 @@ fn main() {
     unsafe {
         KillTimer(hwnd, TIMER_HOOK_WATCHDOG);
     }
+    // lưu các app_modes đã nhớ trên ram xuống đĩa và dừng worker trước khi hủy icon tray
+    let pending_save = with_daemon(|state| {
+        state.tray_alive.store(false, Ordering::Release);
+        if state.app_modes_dirty {
+            state.app_modes_dirty = false;
+            Some(state.cfg.clone())
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(cfg_to_flush) = pending_save {
+        let _ = worker_tx.send(WorkerTask::SaveConfig(cfg_to_flush));
+    }
+    let _ = worker_tx.send(WorkerTask::Shutdown);
+    let _ = worker_handle.join();
+    DAEMON_HWND.store(0, Ordering::Release);
     DAEMON.with(|cell| {
         if let Ok(mut borrow) = cell.try_borrow_mut() {
             *borrow = None;
         }
     });
-    let _ = worker_tx.try_send(WorkerTask::Shutdown);
-    let _ = worker_handle.join();
     unsafe {
         DestroyWindow(hwnd);
     }
@@ -461,7 +694,11 @@ fn handle_admin_toggle(enable_admin: bool, reopen_settings: bool) {
 
     match relaunched {
         Ok(()) => {
-            // gỡ icon tray trước khi thoát hẳn để không để lại icon ma dưới khay hệ thống
+            // ngăn worker dùng hicon sau khi tray đã bị hủy, rồi gỡ icon tray trước khi thoát
+            let _ = with_daemon(|state| {
+                state.tray_alive.store(false, Ordering::Release);
+            });
+            DAEMON_HWND.store(0, Ordering::Release);
             DAEMON.with(|cell| {
                 if let Ok(mut borrow) = cell.try_borrow_mut() {
                     *borrow = None;
@@ -580,12 +817,16 @@ unsafe extern "system" fn daemon_wnd_proc(
             let mouse_msg = (lparam as u32) & 0xFFFF;
             match mouse_msg {
                 WM_LBUTTONUP | NIN_SELECT => {
-                    if let Some((handles, cfg)) = with_daemon(|state| {
+                    if let Some(enabled) = with_daemon(|state| {
                         state.cfg.engine.enabled = !state.cfg.engine.enabled;
-                        state.commit_from_daemon()
+                        let enabled = state.cfg.engine.enabled;
+                        state
+                            .switch_tracker
+                            .record_manual_toggle(&mut state.cfg, enabled);
+                        state.commit_from_daemon();
+                        enabled
                     }) {
-                        notify_manual_toggle_on_current_thread(cfg.engine.enabled);
-                        handles.sync(&cfg);
+                        notify_manual_toggle_on_current_thread(enabled);
                     }
                 }
                 WM_RBUTTONUP => {
@@ -603,53 +844,59 @@ unsafe extern "system" fn daemon_wnd_proc(
             let cmd = wparam & 0xFFFF;
             match cmd {
                 CMD_TOGGLE_VI => {
-                    if let Some((handles, cfg)) = with_daemon(|state| {
+                    if let Some(enabled) = with_daemon(|state| {
                         state.cfg.engine.enabled = !state.cfg.engine.enabled;
-                        state.commit_from_daemon()
+                        let enabled = state.cfg.engine.enabled;
+                        state
+                            .switch_tracker
+                            .record_manual_toggle(&mut state.cfg, enabled);
+                        state.commit_from_daemon();
+                        enabled
                     }) {
-                        notify_manual_toggle_on_current_thread(cfg.engine.enabled);
-                        handles.sync(&cfg);
+                        notify_manual_toggle_on_current_thread(enabled);
                     }
+                }
+                CMD_TOGGLE_SMART_SWITCH => {
+                    let _ = with_daemon(|state| {
+                        state.cfg.smart_switch = !state.cfg.smart_switch;
+                        if state.cfg.smart_switch {
+                            let enabled = state.cfg.engine.enabled;
+                            state
+                                .switch_tracker
+                                .record_manual_toggle(&mut state.cfg, enabled);
+                        }
+                        state.commit_from_daemon();
+                    });
                 }
                 CMD_METHOD_TELEX => {
-                    if let Some((handles, cfg)) = with_daemon(|state| {
+                    let _ = with_daemon(|state| {
                         state.cfg.engine.input_method = InputMethod::Telex;
-                        state.commit_from_daemon()
-                    }) {
-                        handles.sync(&cfg);
-                    }
+                        state.commit_from_daemon();
+                    });
                 }
                 CMD_METHOD_VNI => {
-                    if let Some((handles, cfg)) = with_daemon(|state| {
+                    let _ = with_daemon(|state| {
                         state.cfg.engine.input_method = InputMethod::Vni;
-                        state.commit_from_daemon()
-                    }) {
-                        handles.sync(&cfg);
-                    }
+                        state.commit_from_daemon();
+                    });
                 }
                 CMD_CHARSET_UNICODE => {
-                    if let Some((handles, cfg)) = with_daemon(|state| {
+                    let _ = with_daemon(|state| {
                         state.cfg.charset = Charset::Unicode;
-                        state.commit_from_daemon()
-                    }) {
-                        handles.sync(&cfg);
-                    }
+                        state.commit_from_daemon();
+                    });
                 }
                 CMD_CHARSET_TCVN3 => {
-                    if let Some((handles, cfg)) = with_daemon(|state| {
+                    let _ = with_daemon(|state| {
                         state.cfg.charset = Charset::Tcvn3;
-                        state.commit_from_daemon()
-                    }) {
-                        handles.sync(&cfg);
-                    }
+                        state.commit_from_daemon();
+                    });
                 }
                 CMD_CHARSET_VNI_WIN => {
-                    if let Some((handles, cfg)) = with_daemon(|state| {
+                    let _ = with_daemon(|state| {
                         state.cfg.charset = Charset::VniWindows;
-                        state.commit_from_daemon()
-                    }) {
-                        handles.sync(&cfg);
-                    }
+                        state.commit_from_daemon();
+                    });
                 }
                 CMD_CLIPBOARD_CONVERT => {
                     let _ = with_daemon(|state| {
@@ -666,14 +913,13 @@ unsafe extern "system" fn daemon_wnd_proc(
                     });
                 }
                 CMD_TOGGLE_CLIPBOARD_FALLBACK => {
-                    if let Some((handles, cfg)) = with_daemon(|state| {
+                    let _ = with_daemon(|state| {
                         state.cfg.clipboard_fallback_enabled =
                             !state.cfg.clipboard_fallback_enabled;
                         state.uia.update_policy(build_context_policy(&state.cfg));
-                        state.commit_from_daemon()
-                    }) {
-                        handles.sync(&cfg);
-                    }
+                        state.refresh_foreground_now();
+                        state.commit_from_daemon();
+                    });
                 }
                 CMD_TOGGLE_ADMIN => {
                     handle_admin_toggle(!is_elevated(), false);
@@ -695,27 +941,35 @@ unsafe extern "system" fn daemon_wnd_proc(
         WM_APP_LANGUAGE_TOGGLED => {
             let enabled = wparam != 0;
             let transient = lparam != 0;
-            if let Some((handles, cfg)) = with_daemon(|state| {
+            let _ = with_daemon(|state| {
                 state.cfg.engine.enabled = enabled;
                 if !transient {
+                    state
+                        .switch_tracker
+                        .record_manual_toggle(&mut state.cfg, enabled);
+                    state.app_modes_dirty = false;
                     let _ = state
                         .worker_tx
                         .try_send(WorkerTask::SaveConfig(state.cfg.clone()));
                 }
-                (state.tray.handles(), state.cfg.clone())
-            }) {
-                handles.sync(&cfg);
-            }
+                state.sync_tray_async();
+            });
             return 0;
         }
-        WM_APP_GAME_FOCUS_CHANGED => {
-            if let Some(enabled) = sync_game_mode_on_current_thread()
-                && let Some((handles, cfg)) = with_daemon(|state| {
-                    state.cfg.engine.enabled = enabled;
-                    (state.tray.handles(), state.cfg.clone())
-                })
-            {
-                handles.sync(&cfg);
+        WM_APP_FOREGROUND_CHANGED => {
+            let fg_hwnd = if wparam != 0 {
+                wparam as HWND
+            } else {
+                unsafe { GetForegroundWindow() }
+            };
+            if !fg_hwnd.is_null() {
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(fg_hwnd, &mut pid) };
+                if pid != 0 && pid != std::process::id() && !is_ignored_shell_window(fg_hwnd) {
+                    let _ = with_daemon(|state| {
+                        state.handle_foreground_hwnd(fg_hwnd, pid);
+                    });
+                }
             }
             return 0;
         }
@@ -734,27 +988,41 @@ unsafe extern "system" fn daemon_wnd_proc(
             return 0;
         }
         WM_APP_CONFIG_READY => {
-            if let Some((handles, cfg)) = with_daemon(|state| {
+            let _ = with_daemon(|state| {
                 let reloaded = state
                     .reloaded_slot
                     .lock()
                     .ok()
                     .and_then(|mut guard| guard.take());
                 if let Some((new_cfg, new_wl)) = reloaded {
+                    let prev_enabled = state.cfg.engine.enabled;
+                    let in_game = state.switch_tracker.in_game_mode();
+
                     state.cfg = new_cfg;
+                    let new_enabled = state.cfg.engine.enabled;
+                    if in_game {
+                        state.cfg.engine.enabled = prev_enabled;
+                    } else if new_enabled != prev_enabled
+                        && state
+                            .switch_tracker
+                            .record_manual_toggle(&mut state.cfg, new_enabled)
+                    {
+                        state.app_modes_dirty = true;
+                    }
+
+                    if !state.cfg.smart_switch {
+                        state.active_input_method_override = None;
+                        state.active_charset_override = None;
+                    }
+
                     state.whitelist = new_wl;
                     state.sync_shared();
                     state.uia.update_policy(build_context_policy(&state.cfg));
+                    state.refresh_foreground_now();
                     reset_current_thread_engine();
-                    Some((state.tray.handles(), state.cfg.clone()))
-                } else {
-                    None
+                    state.sync_tray_async();
                 }
-            })
-            .flatten()
-            {
-                handles.sync(&cfg);
-            }
+            });
             return 0;
         }
         WM_APP_TOGGLE_ADMIN => {
@@ -799,6 +1067,7 @@ unsafe extern "system" fn daemon_wnd_proc(
                 let _ = with_daemon(|state| {
                     state.shared.set_force_bypass(false);
                     state.hooks.reinstall_os_hooks();
+                    state.refresh_foreground_now();
                     state.uia.refresh_focus();
                 });
             }
@@ -811,9 +1080,10 @@ unsafe extern "system" fn daemon_wnd_proc(
         _ => {
             let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
             if taskbar_msg != 0 && msg == taskbar_msg {
-                if let Some((handles, cfg)) =
-                    with_daemon(|state| (state.tray.handles(), state.cfg.clone()))
-                {
+                if let Some((handles, cfg)) = with_daemon(|state| {
+                    state.last_tray_visual = None;
+                    (state.tray.handles(), state.cfg.clone())
+                }) {
                     handles.add_to_shell(&cfg);
                 }
                 return 0;

@@ -18,8 +18,25 @@ pub fn is_browser_autocomplete_class(class_name: &str) -> bool {
     )
 }
 
+pub fn is_ignored_shell_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "TaskListThumbnailWnd"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
+            | "XamlExplorerHostIslandWindow"
+            | "Progman"
+            | "WorkerW"
+            | "#32768"
+    )
+}
+
 // đọc class name trên stack để tránh cấp phát string khi chuyển cửa sổ liên tục
-pub(crate) fn is_browser_autocomplete_window(hwnd: HWND) -> bool {
+fn check_window_class(hwnd: HWND, pred: fn(&str) -> bool) -> bool {
     if hwnd.is_null() {
         return false;
     }
@@ -41,8 +58,16 @@ pub(crate) fn is_browser_autocomplete_window(hwnd: HWND) -> bool {
     }
 
     core::str::from_utf8(&ascii[..count])
-        .map(is_browser_autocomplete_class)
+        .map(pred)
         .unwrap_or(false)
+}
+
+pub(crate) fn is_browser_autocomplete_window(hwnd: HWND) -> bool {
+    check_window_class(hwnd, is_browser_autocomplete_class)
+}
+
+pub fn is_ignored_shell_window(hwnd: HWND) -> bool {
+    check_window_class(hwnd, is_ignored_shell_class)
 }
 
 pub(crate) unsafe extern "system" fn win_event_proc(
@@ -55,7 +80,7 @@ pub(crate) unsafe extern "system" fn win_event_proc(
     _dwms_event_time: u32,
 ) {
     let browser_safe = is_browser_autocomplete_window(hwnd);
-    with_hook_context(|ctx| {
+    let fg_cb = with_hook_context(|ctx| {
         ctx.engine.reset();
         ctx.hotkey_tracker.reset();
         ctx.hold_bypass_active = false;
@@ -64,6 +89,11 @@ pub(crate) unsafe extern "system" fn win_event_proc(
         ctx.events.emit(HookEvent::ForegroundChanged {
             hwnd: hwnd as usize,
         });
-    });
+        ctx.foreground_cb
+    })
+    .flatten();
+    if let Some(cb) = fg_cb {
+        cb(hwnd as usize);
+    }
     crate::uia::notify_foreground_changed();
 }

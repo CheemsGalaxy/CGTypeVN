@@ -1,34 +1,31 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use core::mem::{size_of, zeroed};
+mod icons;
+mod win_picker;
+
 use core::ptr;
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
 use app_config::{
-    AppConfig, Charset, GameProfile, SingleInstanceGuard, format_hotkey_display,
-    is_auto_start_enabled, is_elevated, load_or_default, notify_daemon_hotkey_recording,
-    notify_daemon_reload, notify_daemon_settings_closed, notify_daemon_toggle_admin,
-    relaunch_de_elevated, relaunch_elevated, save, set_auto_start,
+    AppConfig, AppRule, AppRuleMode, Charset, GameProfile, SingleInstanceGuard, derive_app_name,
+    format_hotkey_display, is_auto_start_enabled, is_elevated, load_or_default,
+    notify_daemon_hotkey_recording, notify_daemon_reload, notify_daemon_settings_closed,
+    notify_daemon_toggle_admin, relaunch_de_elevated, relaunch_elevated, save, set_auto_start,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use vi_engine::{InputMethod, ToneRule};
 use win_hook::{MAX_GAME_KEYS, ToggleHotkey};
-use windows_sys::Win32::Foundation::{CloseHandle, HWND};
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
-use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
-};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, SW_RESTORE,
-    SetForegroundWindow, ShowWindow,
+    FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, SW_RESTORE, SetForegroundWindow,
+    ShowWindow,
 };
 
 slint::include_modules!();
@@ -54,6 +51,8 @@ fn apply_config(cfg: &AppConfig, win: &SettingsWindow) {
     win.set_macro_enabled(cfg.macro_enabled);
     win.set_auto_start(cfg.auto_start);
     win.set_run_as_admin(is_elevated());
+    win.set_smart_switch(cfg.smart_switch);
+    win.set_smart_switch_fixed_only(cfg.smart_switch_fixed_only);
     win.set_clipboard_fallback_enabled(cfg.clipboard_fallback_enabled);
     let fallback_text = cfg
         .clipboard_fallback_apps
@@ -123,6 +122,99 @@ fn find_our_settings_hwnd() -> HWND {
     unsafe { FindWindowW(ptr::null(), title.as_ptr()) }
 }
 
+#[derive(Default)]
+struct AppUiCache {
+    running_apps: HashMap<String, String>,
+    icons: HashMap<String, Option<Image>>,
+}
+
+impl AppUiCache {
+    fn resolve_icon(&mut self, exe_lower: &str, rule_exe_path: &str) -> Option<Image> {
+        if let Some(cached) = self.icons.get(exe_lower) {
+            return cached.clone();
+        }
+        let candidate = if !rule_exe_path.trim().is_empty() {
+            Some(rule_exe_path.to_string())
+        } else if let Some(running_path) = self.running_apps.get(exe_lower) {
+            Some(running_path.clone())
+        } else {
+            win_picker::resolve_fallback_exe_path(exe_lower)
+        };
+        let extracted = candidate.as_deref().and_then(icons::extract_exe_icon_image);
+        self.icons.insert(exe_lower.to_string(), extracted.clone());
+        extracted
+    }
+}
+
+fn is_exe_in_game_mode(cfg: &AppConfig, exe_lower: &str, rule_exe_path: &str) -> bool {
+    let path_lower = rule_exe_path.trim().to_ascii_lowercase();
+    cfg.game_profiles.iter().any(|p| {
+        if !p.enabled {
+            return false;
+        }
+        let pat_norm = p.executable.trim().replace('/', "\\").to_ascii_lowercase();
+        if pat_norm.is_empty() {
+            return false;
+        }
+        let pat_name = pat_norm.rsplit('\\').next().unwrap_or(&pat_norm);
+        pat_name == exe_lower
+            || (!path_lower.is_empty() && p.matches_process(&path_lower, exe_lower))
+    })
+}
+
+fn sync_app_rules_ui(cfg: &AppConfig, win: &SettingsWindow, cache: &mut AppUiCache) {
+    let search = win.get_app_search_text().trim().to_ascii_lowercase();
+    let filter_mode = win.get_app_filter_mode();
+
+    let mut rows: Vec<(bool, AppRuleItem)> = Vec::new();
+    for rule in cfg.app_rules.iter().rev() {
+        let matches_filter = match filter_mode {
+            1 => rule.mode == AppRuleMode::RememberLast,
+            2 => matches!(rule.mode, AppRuleMode::AlwaysVi | AppRuleMode::AlwaysEn),
+            3 => rule.mode == AppRuleMode::Ignore,
+            _ => true,
+        };
+        if !matches_filter {
+            continue;
+        }
+
+        let exe_lower = rule.executable.trim().to_ascii_lowercase();
+        if !search.is_empty()
+            && !rule.name.to_ascii_lowercase().contains(&search)
+            && !exe_lower.contains(&search)
+        {
+            continue;
+        }
+
+        let is_running = cache.running_apps.contains_key(&exe_lower);
+        let in_game_mode = is_exe_in_game_mode(cfg, &exe_lower, &rule.exe_path);
+        let icon_opt = cache.resolve_icon(&exe_lower, &rule.exe_path);
+        let (badge_letter, badge_color) = icons::monogram_for_app(&rule.name, &exe_lower);
+        let has_icon = icon_opt.is_some();
+
+        rows.push((
+            is_running,
+            AppRuleItem {
+                name: SharedString::from(rule.name.as_ref()),
+                executable: SharedString::from(exe_lower.as_str()),
+                mode_index: rule.mode.to_index(),
+                in_game_mode,
+                is_running,
+                has_overrides: rule.input_method.is_some() || rule.charset.is_some(),
+                has_icon,
+                icon: icon_opt.unwrap_or_default(),
+                badge_letter: SharedString::from(badge_letter.as_str()),
+                badge_color,
+            },
+        ));
+    }
+
+    // ưu tiên hiển thị app đang chạy ở đầu danh sách, giữ nguyên thứ tự vừa dùng trong từng nhóm
+    rows.sort_by_key(|(is_running, _)| !*is_running);
+    let items: Vec<AppRuleItem> = rows.into_iter().map(|(_, item)| item).collect();
+    win.set_filtered_app_rules(ModelRc::from(Rc::new(VecModel::from(items))));
+}
+
 fn pull_config(cfg: &mut AppConfig, win: &SettingsWindow) {
     cfg.engine.enabled = win.get_vi_enabled();
     cfg.engine.input_method = if win.get_input_method_index() == 1 {
@@ -140,9 +232,17 @@ fn pull_config(cfg: &mut AppConfig, win: &SettingsWindow) {
     cfg.engine.spell_check = win.get_spell_check();
     cfg.engine.restore_on_esc = win.get_restore_on_esc();
     cfg.macro_enabled = win.get_macro_enabled();
+    cfg.smart_switch = win.get_smart_switch();
+    cfg.smart_switch_fixed_only = win.get_smart_switch_fixed_only();
 }
 
-fn daemon_exe_path() -> Option<PathBuf> {
+// đọc lại app_rules mới nhất trên đĩa trước khi ghi để không làm mất trạng thái app daemon vừa học
+fn save_preserving_app_rules(cfg: &mut AppConfig) {
+    cfg.app_rules = load_or_default().app_rules;
+    save(cfg);
+}
+
+fn daemon_exe_path() -> Option<std::path::PathBuf> {
     let cur = std::env::current_exe().ok()?;
     Some(cur.parent()?.join(DAEMON_EXE_NAME))
 }
@@ -187,8 +287,15 @@ fn main() {
     initial_cfg.run_as_admin = is_elevated();
     let cfg = Rc::new(RefCell::new(initial_cfg));
 
+    let app_cache = Rc::new(RefCell::new(AppUiCache {
+        running_apps: win_picker::enumerate_running_window_apps(),
+        icons: HashMap::new(),
+    }));
+
     let win = SettingsWindow::new().expect("không khởi tạo được cửa sổ cài đặt slint");
+    win.set_window_icon(icons::render_cgtype_logo_image(32));
     apply_config(&cfg.borrow(), &win);
+    sync_app_rules_ui(&cfg.borrow(), &win, &mut app_cache.borrow_mut());
     sync_game_profiles_ui(&cfg.borrow(), &win, Some(0));
 
     {
@@ -198,7 +305,7 @@ fn main() {
             if let Some(w) = win_weak.upgrade() {
                 let mut state = cfg_ref.borrow_mut();
                 pull_config(&mut state, &w);
-                save(&state);
+                save_preserving_app_rules(&mut state);
                 let _ = notify_daemon_reload();
             }
         });
@@ -213,7 +320,7 @@ fn main() {
                 let target = daemon_exe_path();
                 if set_auto_start(enabled, is_elevated(), target.as_deref()).is_ok() {
                     state.auto_start = enabled;
-                    save(&state);
+                    save_preserving_app_rules(&mut state);
                     let _ = notify_daemon_reload();
                 } else {
                     state.auto_start = is_auto_start_enabled();
@@ -232,7 +339,7 @@ fn main() {
                 let current_elevated = is_elevated();
                 let mut state = cfg_ref.borrow_mut();
                 state.run_as_admin = enabled;
-                save(&state);
+                save_preserving_app_rules(&mut state);
 
                 // nhả mutex trước khi yêu cầu khởi động lại để cửa sổ cài đặt mới mở ngay không bị đụng
                 *guard_ref.borrow_mut() = None;
@@ -261,7 +368,7 @@ fn main() {
 
                 *guard_ref.borrow_mut() = SingleInstanceGuard::acquire(SETTINGS_MUTEX);
                 state.run_as_admin = current_elevated;
-                save(&state);
+                save_preserving_app_rules(&mut state);
                 apply_config(&state, &w);
             }
         });
@@ -279,8 +386,180 @@ fn main() {
                 .map(Box::<str>::from)
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
+            save_preserving_app_rules(&mut state);
+            let _ = notify_daemon_reload();
+        });
+    }
+
+    {
+        let win_weak = win.as_weak();
+        let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
+        win.on_app_filter_changed(move || {
+            if let Some(w) = win_weak.upgrade() {
+                sync_app_rules_ui(&cfg_ref.borrow(), &w, &mut cache_ref.borrow_mut());
+            }
+        });
+    }
+
+    {
+        let win_weak = win.as_weak();
+        let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
+        win.on_app_rule_mode_changed(move |exe, mode_idx| {
+            let mut state = cfg_ref.borrow_mut();
+            if let Some(existing) = state.get_app_rule(exe.as_str()).cloned() {
+                let mut updated = existing;
+                updated.mode = AppRuleMode::from_index(mode_idx);
+                updated.auto_learned = false;
+                state.upsert_app_rule(updated);
+                save(&state);
+                let _ = notify_daemon_reload();
+                if let Some(w) = win_weak.upgrade() {
+                    sync_app_rules_ui(&state, &w, &mut cache_ref.borrow_mut());
+                }
+            }
+        });
+    }
+
+    {
+        let win_weak = win.as_weak();
+        let cfg_ref = Rc::clone(&cfg);
+        win.on_open_app_override(move |exe| {
+            let Some(w) = win_weak.upgrade() else {
+                return;
+            };
+            let state = cfg_ref.borrow();
+            let Some(rule) = state.get_app_rule(exe.as_str()) else {
+                return;
+            };
+            w.set_override_app_name(SharedString::from(rule.name.as_ref()));
+            w.set_override_app_exe(SharedString::from(rule.executable.as_ref()));
+            w.set_override_input_method_index(match rule.input_method {
+                None => 0,
+                Some(InputMethod::Telex) => 1,
+                Some(InputMethod::Vni) => 2,
+            });
+            w.set_override_charset_index(match rule.charset {
+                None => 0,
+                Some(Charset::Unicode) => 1,
+                Some(Charset::Tcvn3) => 2,
+                Some(Charset::VniWindows) => 3,
+            });
+            w.set_override_dialog_open(true);
+        });
+    }
+
+    {
+        let win_weak = win.as_weak();
+        let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
+        win.on_app_rule_override_changed(move |exe, method_idx, charset_idx| {
+            let mut state = cfg_ref.borrow_mut();
+            let Some(mut updated) = state.get_app_rule(exe.as_str()).cloned() else {
+                return;
+            };
+            updated.input_method = match method_idx {
+                1 => Some(InputMethod::Telex),
+                2 => Some(InputMethod::Vni),
+                _ => None,
+            };
+            updated.charset = match charset_idx {
+                1 => Some(Charset::Unicode),
+                2 => Some(Charset::Tcvn3),
+                3 => Some(Charset::VniWindows),
+                _ => None,
+            };
+            state.upsert_app_rule(updated);
             save(&state);
             let _ = notify_daemon_reload();
+            if let Some(w) = win_weak.upgrade() {
+                sync_app_rules_ui(&state, &w, &mut cache_ref.borrow_mut());
+            }
+        });
+    }
+
+    {
+        let win_weak = win.as_weak();
+        let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
+        win.on_reset_app_override(move || {
+            let Some(w) = win_weak.upgrade() else {
+                return;
+            };
+            let exe = w.get_override_app_exe();
+            let mut state = cfg_ref.borrow_mut();
+            if let Some(mut updated) = state.get_app_rule(exe.as_str()).cloned() {
+                updated.input_method = None;
+                updated.charset = None;
+                state.upsert_app_rule(updated);
+                save(&state);
+                let _ = notify_daemon_reload();
+                w.set_override_input_method_index(0);
+                w.set_override_charset_index(0);
+                sync_app_rules_ui(&state, &w, &mut cache_ref.borrow_mut());
+            }
+        });
+    }
+
+    {
+        let win_weak = win.as_weak();
+        win.on_close_app_override(move || {
+            if let Some(w) = win_weak.upgrade() {
+                w.set_override_dialog_open(false);
+            }
+        });
+    }
+
+    {
+        let win_weak = win.as_weak();
+        let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
+        win.on_remove_app_rule(move |exe| {
+            let mut state = cfg_ref.borrow_mut();
+            if state.remove_app_rule(exe.as_str()) {
+                save(&state);
+                let _ = notify_daemon_reload();
+                if let Some(w) = win_weak.upgrade() {
+                    if w.get_override_dialog_open() && w.get_override_app_exe() == exe {
+                        w.set_override_dialog_open(false);
+                    }
+                    sync_app_rules_ui(&state, &w, &mut cache_ref.borrow_mut());
+                }
+            }
+        });
+    }
+
+    {
+        let win_weak = win.as_weak();
+        let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
+        win.on_clear_auto_app_history(move || {
+            let mut state = cfg_ref.borrow_mut();
+            state.clear_auto_learned_app_rules();
+            save(&state);
+            let _ = notify_daemon_reload();
+            if let Some(w) = win_weak.upgrade() {
+                w.set_override_dialog_open(false);
+                sync_app_rules_ui(&state, &w, &mut cache_ref.borrow_mut());
+            }
+        });
+    }
+
+    {
+        let win_weak = win.as_weak();
+        let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
+        win.on_reset_app_rules_default(move || {
+            let mut state = cfg_ref.borrow_mut();
+            state.reset_app_rules_to_default();
+            save(&state);
+            let _ = notify_daemon_reload();
+            if let Some(w) = win_weak.upgrade() {
+                w.set_override_dialog_open(false);
+                apply_config(&state, &w);
+                sync_app_rules_ui(&state, &w, &mut cache_ref.borrow_mut());
+            }
         });
     }
 
@@ -407,7 +686,7 @@ fn main() {
                         HotkeyCaptureTarget::GlobalHotkey => {
                             let mut state = cfg_tick.borrow_mut();
                             state.hotkey = new_hotkey;
-                            save(&state);
+                            save_preserving_app_rules(&mut state);
                             let _ = notify_daemon_reload();
                         }
                         HotkeyCaptureTarget::GameActivateKey(idx) => {
@@ -416,7 +695,7 @@ fn main() {
                             if let Some(p) = profiles.get_mut(idx) {
                                 add_unique_game_key(&mut p.activate_keys, new_hotkey);
                                 state.game_profiles = profiles.into_boxed_slice();
-                                save(&state);
+                                save_preserving_app_rules(&mut state);
                                 let _ = notify_daemon_reload();
                             }
                             if let Some(w) = win_tick.upgrade() {
@@ -429,7 +708,7 @@ fn main() {
                             if let Some(p) = profiles.get_mut(idx) {
                                 add_unique_game_key(&mut p.deactivate_keys, new_hotkey);
                                 state.game_profiles = profiles.into_boxed_slice();
-                                save(&state);
+                                save_preserving_app_rules(&mut state);
                                 let _ = notify_daemon_reload();
                             }
                             if let Some(w) = win_tick.upgrade() {
@@ -467,7 +746,7 @@ fn main() {
                                 modifiers: peak,
                                 virtual_key: 0,
                             };
-                            save(&state);
+                            save_preserving_app_rules(&mut state);
                             let _ = notify_daemon_reload();
                         }
                         stop_tick();
@@ -533,7 +812,7 @@ fn main() {
                     list.remove(kidx);
                     *target = list.into_boxed_slice();
                     state.game_profiles = profiles.into_boxed_slice();
-                    save(&state);
+                    save_preserving_app_rules(&mut state);
                     let _ = notify_daemon_reload();
                     sync_game_profiles_ui(&state, &w, Some(pidx));
                 }
@@ -559,6 +838,7 @@ fn main() {
     {
         let win_weak = win.as_weak();
         let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
         let stop_fn = stop_recording.clone();
         win.on_add_game_profile(move || {
             stop_fn();
@@ -569,9 +849,10 @@ fn main() {
                 profiles.push(GameProfile::default_for_exe(&format!("Game #{num}"), ""));
                 let new_idx = profiles.len() - 1;
                 state.game_profiles = profiles.into_boxed_slice();
-                save(&state);
+                save_preserving_app_rules(&mut state);
                 let _ = notify_daemon_reload();
                 sync_game_profiles_ui(&state, &w, Some(new_idx));
+                sync_app_rules_ui(&state, &w, &mut cache_ref.borrow_mut());
             }
         });
     }
@@ -579,6 +860,7 @@ fn main() {
     {
         let win_weak = win.as_weak();
         let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
         let stop_fn = stop_recording.clone();
         win.on_remove_game_profile(move |idx| {
             stop_fn();
@@ -592,7 +874,7 @@ fn main() {
                 if ridx < profiles.len() {
                     profiles.remove(ridx);
                     state.game_profiles = profiles.into_boxed_slice();
-                    save(&state);
+                    save_preserving_app_rules(&mut state);
                     let _ = notify_daemon_reload();
                     let next_idx = if state.game_profiles.is_empty() {
                         None
@@ -600,6 +882,7 @@ fn main() {
                         Some(ridx.min(state.game_profiles.len() - 1))
                     };
                     sync_game_profiles_ui(&state, &w, next_idx);
+                    sync_app_rules_ui(&state, &w, &mut cache_ref.borrow_mut());
                 }
             }
         });
@@ -608,6 +891,7 @@ fn main() {
     {
         let win_weak = win.as_weak();
         let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
         win.on_game_profile_edited(move |name, exe, enabled| {
             let Some(w) = win_weak.upgrade() else {
                 return;
@@ -624,7 +908,7 @@ fn main() {
                 p.executable = Box::from(exe.as_str());
                 p.enabled = enabled;
                 state.game_profiles = profiles.into_boxed_slice();
-                save(&state);
+                save_preserving_app_rules(&mut state);
                 let _ = notify_daemon_reload();
                 let items: Vec<GameProfileItem> = state
                     .game_profiles
@@ -636,6 +920,7 @@ fn main() {
                     })
                     .collect();
                 w.set_game_profiles(ModelRc::from(Rc::new(VecModel::from(items))));
+                sync_app_rules_ui(&state, &w, &mut cache_ref.borrow_mut());
             }
         });
     }
@@ -643,6 +928,7 @@ fn main() {
     {
         let win_weak = win.as_weak();
         let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
         let stop_fn = stop_recording.clone();
         win.on_browse_game_exe(move || {
             stop_fn();
@@ -653,7 +939,8 @@ fn main() {
             if idx < 0 {
                 return;
             }
-            let Some(chosen) = browse_executable_dialog() else {
+            let Some(chosen) = win_picker::browse_executable_dialog(find_our_settings_hwnd())
+            else {
                 return;
             };
             let pidx = idx as usize;
@@ -671,80 +958,223 @@ fn main() {
                     p.name = Box::from(stem.as_str());
                 }
                 state.game_profiles = profiles.into_boxed_slice();
-                save(&state);
+                save_preserving_app_rules(&mut state);
                 let _ = notify_daemon_reload();
                 sync_game_profiles_ui(&state, &w, Some(pidx));
+                sync_app_rules_ui(&state, &w, &mut cache_ref.borrow_mut());
             }
         });
     }
 
-    let pick_timer = Rc::new(Timer::default());
     {
         let win_weak = win.as_weak();
         let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
         let stop_fn = stop_recording.clone();
-        let pick_timer_ref = Rc::clone(&pick_timer);
-        win.on_pick_active_window(move || {
+        win.on_add_app_browse(move || {
             stop_fn();
             let Some(w) = win_weak.upgrade() else {
                 return;
             };
-            if w.get_picking_window() {
-                pick_timer_ref.stop();
-                w.set_picking_window(false);
+            let Some(chosen) = win_picker::browse_executable_dialog(find_our_settings_hwnd())
+            else {
+                return;
+            };
+            let Some(file_name) = chosen.file_name().and_then(|s| s.to_str()) else {
+                return;
+            };
+            let exe_lower = file_name.trim().to_ascii_lowercase();
+            let exe_path = chosen.to_string_lossy().to_string();
+            let stem = chosen
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| derive_app_name(&exe_lower));
+
+            let mut state = cfg_ref.borrow_mut();
+            let updated = if let Some(mut existing) = state.get_app_rule(&exe_lower).cloned() {
+                existing.exe_path = Box::from(exe_path.as_str());
+                existing.auto_learned = false;
+                existing
+            } else {
+                AppRule {
+                    name: Box::from(stem.as_str()),
+                    executable: Box::from(exe_lower.as_str()),
+                    exe_path: Box::from(exe_path.as_str()),
+                    mode: AppRuleMode::RememberLast,
+                    last_enabled: None,
+                    input_method: None,
+                    charset: None,
+                    auto_learned: false,
+                }
+            };
+            state.upsert_app_rule(updated);
+            save(&state);
+            let _ = notify_daemon_reload();
+            {
+                let mut cache = cache_ref.borrow_mut();
+                cache.icons.remove(&exe_lower);
+                sync_app_rules_ui(&state, &w, &mut cache);
+            }
+        });
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PickTarget {
+        GameProfile(usize),
+        AppRule,
+    }
+
+    let pick_timer = Rc::new(Timer::default());
+    let pick_target = Rc::new(RefCell::new(None::<PickTarget>));
+
+    let start_window_picker = {
+        let win_weak = win.as_weak();
+        let cfg_ref = Rc::clone(&cfg);
+        let cache_ref = Rc::clone(&app_cache);
+        let stop_fn = stop_recording.clone();
+        let pick_timer_ref = Rc::clone(&pick_timer);
+        let pick_target_ref = Rc::clone(&pick_target);
+        move |target: PickTarget| {
+            stop_fn();
+            let Some(w) = win_weak.upgrade() else {
+                return;
+            };
+            let current = *pick_target_ref.borrow();
+            pick_timer_ref.stop();
+            *pick_target_ref.borrow_mut() = None;
+            w.set_picking_window(false);
+            w.set_picking_app_window(false);
+            if current == Some(target) {
                 return;
             }
-            let idx = w.get_selected_game_index();
-            if idx < 0 {
-                return;
+
+            *pick_target_ref.borrow_mut() = Some(target);
+            match target {
+                PickTarget::GameProfile(_) => w.set_picking_window(true),
+                PickTarget::AppRule => w.set_picking_app_window(true),
             }
-            w.set_picking_window(true);
 
             let ticks = Rc::new(RefCell::new(0u32));
             let win_tick = win_weak.clone();
             let cfg_tick = Rc::clone(&cfg_ref);
+            let cache_tick = Rc::clone(&cache_ref);
             let timer_stop = Rc::clone(&pick_timer_ref);
-            let pidx = idx as usize;
+            let target_stop = Rc::clone(&pick_target_ref);
             pick_timer_ref.start(TimerMode::Repeated, Duration::from_millis(100), move || {
                 let mut count = ticks.borrow_mut();
                 *count += 1;
                 if *count > 100 {
                     timer_stop.stop();
+                    *target_stop.borrow_mut() = None;
                     if let Some(w) = win_tick.upgrade() {
                         w.set_picking_window(false);
+                        w.set_picking_app_window(false);
                     }
                     return;
                 }
 
-                if let Some((exe_name, title)) = capture_other_foreground_window() {
+                if let Some(picked) = win_picker::capture_other_foreground_window() {
+                    let active_target = target_stop.borrow_mut().take();
                     timer_stop.stop();
+
                     let mut state = cfg_tick.borrow_mut();
-                    let mut profiles = state.game_profiles.to_vec();
-                    if let Some(p) = profiles.get_mut(pidx) {
-                        p.executable = Box::from(exe_name.as_str());
-                        if p.name.trim().is_empty() || p.name.starts_with("Game #") {
-                            let auto_name = if !title.trim().is_empty() {
-                                title
-                            } else {
-                                Path::new(&exe_name)
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(&exe_name)
-                                    .to_string()
-                            };
-                            p.name = Box::from(auto_name.as_str());
+                    match active_target {
+                        Some(PickTarget::GameProfile(pidx)) => {
+                            let mut profiles = state.game_profiles.to_vec();
+                            if let Some(p) = profiles.get_mut(pidx) {
+                                p.executable = Box::from(picked.exe_name.as_str());
+                                if p.name.trim().is_empty() || p.name.starts_with("Game #") {
+                                    let auto_name = if !picked.title.trim().is_empty() {
+                                        picked.title.clone()
+                                    } else {
+                                        Path::new(&picked.exe_name)
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or(&picked.exe_name)
+                                            .to_string()
+                                    };
+                                    p.name = Box::from(auto_name.as_str());
+                                }
+                                state.game_profiles = profiles.into_boxed_slice();
+                                save_preserving_app_rules(&mut state);
+                                let _ = notify_daemon_reload();
+                            }
+                            if let Some(w) = win_tick.upgrade() {
+                                w.set_picking_window(false);
+                                w.set_picking_app_window(false);
+                                sync_game_profiles_ui(&state, &w, Some(pidx));
+                                sync_app_rules_ui(&state, &w, &mut cache_tick.borrow_mut());
+                            }
                         }
-                        state.game_profiles = profiles.into_boxed_slice();
-                        save(&state);
-                        let _ = notify_daemon_reload();
-                    }
-                    if let Some(w) = win_tick.upgrade() {
-                        w.set_picking_window(false);
-                        sync_game_profiles_ui(&state, &w, Some(pidx));
+                        Some(PickTarget::AppRule) => {
+                            let exe_lower = picked.exe_name.trim().to_ascii_lowercase();
+                            let auto_name = if !picked.title.trim().is_empty() {
+                                picked.title.clone()
+                            } else {
+                                derive_app_name(&exe_lower)
+                            };
+                            let updated = if let Some(mut existing) =
+                                state.get_app_rule(&exe_lower).cloned()
+                            {
+                                existing.exe_path = Box::from(picked.exe_path.as_str());
+                                existing.auto_learned = false;
+                                existing
+                            } else {
+                                AppRule {
+                                    name: Box::from(auto_name.as_str()),
+                                    executable: Box::from(exe_lower.as_str()),
+                                    exe_path: Box::from(picked.exe_path.as_str()),
+                                    mode: AppRuleMode::RememberLast,
+                                    last_enabled: None,
+                                    input_method: None,
+                                    charset: None,
+                                    auto_learned: false,
+                                }
+                            };
+                            state.upsert_app_rule(updated);
+                            save(&state);
+                            let _ = notify_daemon_reload();
+                            if let Some(w) = win_tick.upgrade() {
+                                w.set_picking_window(false);
+                                w.set_picking_app_window(false);
+                                let mut cache = cache_tick.borrow_mut();
+                                cache
+                                    .running_apps
+                                    .insert(exe_lower.clone(), picked.exe_path);
+                                cache.icons.remove(&exe_lower);
+                                sync_app_rules_ui(&state, &w, &mut cache);
+                            }
+                        }
+                        None => {}
                     }
                     focus_existing_settings_window();
                 }
             });
+        }
+    };
+
+    {
+        let win_weak = win.as_weak();
+        let start_fn = start_window_picker.clone();
+        win.on_pick_active_window(move || {
+            let Some(w) = win_weak.upgrade() else {
+                return;
+            };
+            let idx = w.get_selected_game_index();
+            if idx < 0 {
+                return;
+            }
+            start_fn(PickTarget::GameProfile(idx as usize));
+        });
+    }
+
+    {
+        let start_fn = start_window_picker;
+        win.on_add_app_pick_window(move || {
+            start_fn(PickTarget::AppRule);
         });
     }
 
@@ -757,7 +1187,7 @@ fn main() {
             if let Some(w) = win_weak.upgrade() {
                 let mut state = cfg_ref.borrow_mut();
                 state.hotkey = ToggleHotkey::ctrl_shift();
-                save(&state);
+                save_preserving_app_rules(&mut state);
                 let _ = notify_daemon_reload();
                 apply_config(&state, &w);
             }
@@ -776,7 +1206,7 @@ fn main() {
                     modifiers: 0,
                     virtual_key: 0,
                 };
-                save(&state);
+                save_preserving_app_rules(&mut state);
                 let _ = notify_daemon_reload();
                 apply_config(&state, &w);
             }
@@ -837,65 +1267,4 @@ fn add_unique_game_key(target: &mut Box<[ToggleHotkey]>, hk: ToggleHotkey) {
     let mut list = target.to_vec();
     list.push(hk);
     *target = list.into_boxed_slice();
-}
-
-fn browse_executable_dialog() -> Option<PathBuf> {
-    let mut file_buf = [0u16; 520];
-    let filter: Vec<u16> = "Executable (*.exe)\0*.exe\0All Files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
-    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
-    ofn.hwndOwner = find_our_settings_hwnd();
-    ofn.lpstrFilter = filter.as_ptr();
-    ofn.lpstrFile = file_buf.as_mut_ptr();
-    ofn.nMaxFile = file_buf.len() as u32;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
-    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
-    if ok == 0 {
-        return None;
-    }
-    let end = file_buf
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(file_buf.len());
-    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
-}
-
-fn capture_other_foreground_window() -> Option<(String, String)> {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return None;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 || pid == std::process::id() {
-            return None;
-        }
-
-        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if proc_handle.is_null() {
-            return None;
-        }
-        let mut path_buf = [0u16; 260];
-        let mut len = path_buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut len);
-        CloseHandle(proc_handle);
-        if ok == 0 || len == 0 {
-            return None;
-        }
-        let full = String::from_utf16_lossy(&path_buf[..len as usize]);
-        let exe_name = full.rsplit('\\').next()?.to_string();
-
-        let mut title_buf = [0u16; 256];
-        let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
-        let title = if tlen > 0 {
-            String::from_utf16_lossy(&title_buf[..tlen as usize])
-        } else {
-            String::new()
-        };
-        Some((exe_name, title))
-    }
 }

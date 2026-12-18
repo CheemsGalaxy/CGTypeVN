@@ -8,6 +8,102 @@ use win_hook::{DEFAULT_CLIPBOARD_RESTORE_DELAY_MS, GameProfile, ToggleHotkey};
 use crate::macros::MacroTable;
 
 const VK_RMENU_DEFAULT: u16 = 0xA5;
+pub const MAX_APP_RULES: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppRuleMode {
+    #[default]
+    RememberLast,
+    AlwaysVi,
+    AlwaysEn,
+    Ignore,
+}
+
+impl AppRuleMode {
+    pub const fn to_index(self) -> i32 {
+        match self {
+            Self::RememberLast => 0,
+            Self::AlwaysVi => 1,
+            Self::AlwaysEn => 2,
+            Self::Ignore => 3,
+        }
+    }
+
+    pub const fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::AlwaysVi,
+            2 => Self::AlwaysEn,
+            3 => Self::Ignore,
+            _ => Self::RememberLast,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RememberLast => "remember",
+            Self::AlwaysVi => "always_vi",
+            Self::AlwaysEn => "always_en",
+            Self::Ignore => "ignore",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "always_vi" => Self::AlwaysVi,
+            "always_en" => Self::AlwaysEn,
+            "ignore" => Self::Ignore,
+            _ => Self::RememberLast,
+        }
+    }
+
+    pub const fn is_pinned(self) -> bool {
+        matches!(self, Self::AlwaysVi | Self::AlwaysEn | Self::Ignore)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppRule {
+    pub name: Box<str>,
+    pub executable: Box<str>,
+    pub exe_path: Box<str>,
+    pub mode: AppRuleMode,
+    pub last_enabled: Option<bool>,
+    pub input_method: Option<InputMethod>,
+    pub charset: Option<Charset>,
+    pub auto_learned: bool,
+}
+
+pub fn derive_app_name(executable: &str) -> String {
+    let base = executable
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let stem = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    };
+    let clean = stem.trim_matches(|c| c == '-' || c == '_');
+    if clean.is_empty() {
+        return if base.is_empty() {
+            "App".to_string()
+        } else {
+            base.to_string()
+        };
+    }
+    let mut chars = clean.chars();
+    let Some(first) = chars.next() else {
+        return "App".to_string();
+    };
+    let mut out = String::with_capacity(clean.len());
+    for ch in first.to_uppercase() {
+        out.push(ch);
+    }
+    out.push_str(chars.as_str());
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Charset {
@@ -70,12 +166,15 @@ pub struct AppConfig {
     pub trigger_on_tab_only: bool,
     pub auto_start: bool,
     pub run_as_admin: bool,
+    pub smart_switch: bool,
+    pub smart_switch_fixed_only: bool,
     pub clipboard_fallback_enabled: bool,
     pub clipboard_restore_delay_ms: u32,
     pub paced_apps: Box<[Box<str>]>,
     pub clipboard_fallback_apps: Box<[Box<str>]>,
     pub game_profiles: Box<[GameProfile]>,
     pub exclusions: Box<[ExclusionRule]>,
+    pub app_rules: Box<[AppRule]>,
     pub macros: MacroTable,
 }
 
@@ -90,15 +189,180 @@ impl Default for AppConfig {
             trigger_on_tab_only: true,
             auto_start: false,
             run_as_admin: false,
+            smart_switch: true,
+            smart_switch_fixed_only: false,
             clipboard_fallback_enabled: true,
             clipboard_restore_delay_ms: DEFAULT_CLIPBOARD_RESTORE_DELAY_MS,
             paced_apps: default_paced_apps(),
             clipboard_fallback_apps: default_clipboard_fallback_apps(),
             game_profiles: Box::default(),
             exclusions: default_exclusion_rules(),
+            app_rules: Box::default(),
             macros: MacroTable::default(),
         }
     }
+}
+
+impl AppConfig {
+    pub fn get_app_rule(&self, exe_lower: &str) -> Option<&AppRule> {
+        let needle = exe_lower.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.app_rules
+            .iter()
+            .find(|r| r.executable.eq_ignore_ascii_case(needle))
+    }
+
+    pub fn get_app_mode(&self, exe_lower: &str) -> Option<bool> {
+        let rule = self.get_app_rule(exe_lower)?;
+        match rule.mode {
+            AppRuleMode::AlwaysVi => Some(true),
+            AppRuleMode::AlwaysEn => Some(false),
+            AppRuleMode::RememberLast => rule.last_enabled,
+            AppRuleMode::Ignore => None,
+        }
+    }
+
+    pub fn record_auto_app_mode(&mut self, exe_lower: &str, exe_path: &str, enabled: bool) -> bool {
+        let key = exe_lower.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        let mut list = self.app_rules.to_vec();
+        if let Some(pos) = list
+            .iter()
+            .position(|r| r.executable.eq_ignore_ascii_case(&key))
+        {
+            let mut changed = false;
+            if list[pos].exe_path.is_empty() && !exe_path.is_empty() {
+                list[pos].exe_path = Box::from(exe_path);
+                changed = true;
+            }
+            if list[pos].mode == AppRuleMode::RememberLast && !self.smart_switch_fixed_only {
+                let state_changed = list[pos].last_enabled != Some(enabled);
+                if state_changed {
+                    list[pos].last_enabled = Some(enabled);
+                    let updated = list.remove(pos);
+                    list.push(updated);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.app_rules = list.into_boxed_slice();
+            }
+            return changed;
+        }
+
+        if self.smart_switch_fixed_only {
+            return false;
+        }
+
+        list.push(AppRule {
+            name: derive_app_name(&key).into_boxed_str(),
+            executable: key.into_boxed_str(),
+            exe_path: Box::from(exe_path),
+            mode: AppRuleMode::RememberLast,
+            last_enabled: Some(enabled),
+            input_method: None,
+            charset: None,
+            auto_learned: true,
+        });
+        trim_app_rules_to_cap(&mut list);
+        self.app_rules = list.into_boxed_slice();
+        true
+    }
+
+    pub fn upsert_app_rule(&mut self, mut rule: AppRule) {
+        let key = rule.executable.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        rule.executable = key.clone().into_boxed_str();
+        if rule.name.trim().is_empty() {
+            rule.name = derive_app_name(&key).into_boxed_str();
+        }
+        let mut list = self.app_rules.to_vec();
+        if let Some(pos) = list
+            .iter()
+            .position(|r| r.executable.eq_ignore_ascii_case(&key))
+        {
+            list[pos] = rule;
+        } else {
+            list.push(rule);
+            trim_app_rules_to_cap(&mut list);
+        }
+        self.app_rules = list.into_boxed_slice();
+    }
+
+    pub fn remove_app_rule(&mut self, exe_lower: &str) -> bool {
+        let needle = exe_lower.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let mut list = self.app_rules.to_vec();
+        let prev_len = list.len();
+        list.retain(|r| !r.executable.eq_ignore_ascii_case(needle));
+        if list.len() != prev_len {
+            self.app_rules = list.into_boxed_slice();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_auto_learned_app_rules(&mut self) {
+        let mut list: Vec<AppRule> = self
+            .app_rules
+            .iter()
+            .filter(|r| {
+                !(r.auto_learned
+                    && r.mode == AppRuleMode::RememberLast
+                    && r.input_method.is_none()
+                    && r.charset.is_none())
+            })
+            .cloned()
+            .collect();
+        for rule in &mut list {
+            if rule.mode == AppRuleMode::RememberLast {
+                rule.last_enabled = None;
+            }
+        }
+        self.app_rules = list.into_boxed_slice();
+    }
+
+    pub fn reset_app_rules_to_default(&mut self) {
+        self.smart_switch = true;
+        self.smart_switch_fixed_only = false;
+        self.app_rules = Box::default();
+    }
+}
+
+fn trim_app_rules_to_cap(list: &mut Vec<AppRule>) {
+    while list.len() > MAX_APP_RULES {
+        let evict_idx = list
+            .iter()
+            .position(|r| r.auto_learned && r.mode == AppRuleMode::RememberLast)
+            .unwrap_or(0);
+        list.remove(evict_idx);
+    }
+}
+
+fn upsert_legacy_app_mode(list: &mut Vec<(Box<str>, bool)>, key: String, enabled: bool) -> bool {
+    if let Some(pos) = list.iter().position(|(exe, _)| exe.as_ref() == key) {
+        if list[pos].1 == enabled {
+            return false;
+        }
+        let mut item = list.remove(pos);
+        item.1 = enabled;
+        list.push(item);
+        return true;
+    }
+    list.push((key.into_boxed_str(), enabled));
+    while list.len() > MAX_APP_RULES {
+        list.remove(0);
+    }
+    true
 }
 
 pub fn format_hotkey_display(hotkey: ToggleHotkey) -> String {
@@ -394,7 +658,7 @@ pub fn serialize_toml(cfg: &AppConfig) -> String {
     let hotkey = format_hotkey_toml(cfg.hotkey);
 
     let mut out = format!(
-        "enabled = {}\ninput_method = \"{}\"\ncharset = \"{}\"\ntone_rule = \"{}\"\nfree_tone_marking = {}\nspell_check = {}\nrestore_on_esc = {}\nsmart_w = {}\nmacro_enabled = {}\ntrigger_on_tab_only = {}\nhotkey = \"{}\"\nhold_bypass_vk = {}\nauto_start = {}\nrun_as_admin = {}\nclipboard_fallback_enabled = {}\nclipboard_restore_delay_ms = {}\n",
+        "enabled = {}\ninput_method = \"{}\"\ncharset = \"{}\"\ntone_rule = \"{}\"\nfree_tone_marking = {}\nspell_check = {}\nrestore_on_esc = {}\nsmart_w = {}\nmacro_enabled = {}\ntrigger_on_tab_only = {}\nhotkey = \"{}\"\nhold_bypass_vk = {}\nauto_start = {}\nrun_as_admin = {}\nsmart_switch = {}\nsmart_switch_fixed_only = {}\nclipboard_fallback_enabled = {}\nclipboard_restore_delay_ms = {}\n",
         cfg.engine.enabled,
         method,
         cfg.charset.as_str(),
@@ -409,6 +673,8 @@ pub fn serialize_toml(cfg: &AppConfig) -> String {
         cfg.hold_bypass_vk,
         cfg.auto_start,
         cfg.run_as_admin,
+        cfg.smart_switch,
+        cfg.smart_switch_fixed_only,
         cfg.clipboard_fallback_enabled,
         cfg.clipboard_restore_delay_ms,
     );
@@ -466,6 +732,49 @@ pub fn serialize_toml(cfg: &AppConfig) -> String {
         push_string_array_line(&mut out, "deactivate_keys", &deact);
     }
 
+    for rule in cfg.app_rules.iter() {
+        if rule.executable.trim().is_empty() {
+            continue;
+        }
+        out.push_str("\n[[app_rules]]\n");
+        out.push_str("name = \"");
+        push_toml_escaped(&mut out, &rule.name);
+        out.push_str("\"\nexecutable = \"");
+        push_toml_escaped(&mut out, &rule.executable);
+        out.push_str("\"\n");
+        if !rule.exe_path.is_empty() {
+            out.push_str("exe_path = \"");
+            push_toml_escaped(&mut out, &rule.exe_path);
+            out.push_str("\"\n");
+        }
+        out.push_str("mode = \"");
+        out.push_str(rule.mode.as_str());
+        out.push_str("\"\n");
+        if let Some(last) = rule.last_enabled {
+            out.push_str("last_enabled = ");
+            out.push_str(if last { "true\n" } else { "false\n" });
+        }
+        if let Some(m) = rule.input_method {
+            out.push_str("input_method = \"");
+            out.push_str(match m {
+                InputMethod::Telex => "telex",
+                InputMethod::Vni => "vni",
+            });
+            out.push_str("\"\n");
+        }
+        if let Some(c) = rule.charset {
+            out.push_str("charset = \"");
+            out.push_str(c.as_str());
+            out.push_str("\"\n");
+        }
+        out.push_str("auto_learned = ");
+        out.push_str(if rule.auto_learned {
+            "true\n"
+        } else {
+            "false\n"
+        });
+    }
+
     out
 }
 
@@ -475,6 +784,8 @@ pub fn parse_toml(content: &str) -> AppConfig {
     let mut parsed_macros: Vec<(Box<str>, Box<str>)> = Vec::new();
     let mut parsed_rules: Vec<ExclusionRule> = Vec::new();
     let mut parsed_games: Vec<GameProfile> = Vec::new();
+    let mut parsed_app_rules: Vec<AppRule> = Vec::new();
+    let mut parsed_app_modes: Vec<(Box<str>, bool)> = Vec::new();
     let mut saw_exclusions = false;
 
     for line in content.lines() {
@@ -484,6 +795,24 @@ pub fn parse_toml(content: &str) -> AppConfig {
         }
         if trimmed == "[macros]" {
             section = Section::Macros;
+            continue;
+        }
+        if trimmed == "[app_modes]" {
+            section = Section::AppModes;
+            continue;
+        }
+        if trimmed == "[[app_rules]]" {
+            section = Section::AppRule;
+            parsed_app_rules.push(AppRule {
+                name: Box::from(""),
+                executable: Box::from(""),
+                exe_path: Box::from(""),
+                mode: AppRuleMode::RememberLast,
+                last_enabled: None,
+                input_method: None,
+                charset: None,
+                auto_learned: false,
+            });
             continue;
         }
         if trimmed == "[[exclusions]]" {
@@ -553,6 +882,10 @@ pub fn parse_toml(content: &str) -> AppConfig {
                 }
                 "auto_start" => cfg.auto_start = parse_bool(&val, cfg.auto_start),
                 "run_as_admin" => cfg.run_as_admin = parse_bool(&val, cfg.run_as_admin),
+                "smart_switch" => cfg.smart_switch = parse_bool(&val, cfg.smart_switch),
+                "smart_switch_fixed_only" => {
+                    cfg.smart_switch_fixed_only = parse_bool(&val, cfg.smart_switch_fixed_only)
+                }
                 "clipboard_fallback_enabled" => {
                     cfg.clipboard_fallback_enabled =
                         parse_bool(&val, cfg.clipboard_fallback_enabled)
@@ -611,6 +944,55 @@ pub fn parse_toml(content: &str) -> AppConfig {
                     }
                 }
             }
+            Section::AppRule => {
+                if let Some(rule) = parsed_app_rules.last_mut() {
+                    match key {
+                        "name" => rule.name = val.into_boxed_str(),
+                        "executable" => {
+                            rule.executable = val.trim().to_ascii_lowercase().into_boxed_str()
+                        }
+                        "exe_path" => rule.exe_path = val.into_boxed_str(),
+                        "mode" => rule.mode = AppRuleMode::parse(&val),
+                        "last_enabled" => {
+                            rule.last_enabled = match val.as_str() {
+                                "true" => Some(true),
+                                "false" => Some(false),
+                                _ => None,
+                            };
+                        }
+                        "input_method" => {
+                            rule.input_method = match val.as_str() {
+                                "telex" => Some(InputMethod::Telex),
+                                "vni" => Some(InputMethod::Vni),
+                                _ => None,
+                            };
+                        }
+                        "charset" => {
+                            rule.charset = match val.as_str() {
+                                "unicode" => Some(Charset::Unicode),
+                                "tcvn3" => Some(Charset::Tcvn3),
+                                "vni_windows" => Some(Charset::VniWindows),
+                                _ => None,
+                            };
+                        }
+                        "auto_learned" => rule.auto_learned = parse_bool(&val, rule.auto_learned),
+                        _ => {}
+                    }
+                }
+            }
+            Section::AppModes => {
+                let exe_key = unescape_toml_string(key).trim().to_ascii_lowercase();
+                if !exe_key.is_empty() {
+                    let parsed = match val.as_str() {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    };
+                    if let Some(enabled) = parsed {
+                        upsert_legacy_app_mode(&mut parsed_app_modes, exe_key, enabled);
+                    }
+                }
+            }
             Section::Other => {}
         }
     }
@@ -624,6 +1006,48 @@ pub fn parse_toml(content: &str) -> AppConfig {
     if !parsed_games.is_empty() {
         cfg.game_profiles = parsed_games.into_boxed_slice();
     }
+
+    let mut final_app_rules: Vec<AppRule> = Vec::with_capacity(parsed_app_rules.len());
+    for mut rule in parsed_app_rules {
+        let exe = rule.executable.trim().to_ascii_lowercase();
+        if exe.is_empty() {
+            continue;
+        }
+        rule.executable = exe.clone().into_boxed_str();
+        if rule.name.trim().is_empty() {
+            rule.name = derive_app_name(&exe).into_boxed_str();
+        }
+        if let Some(pos) = final_app_rules
+            .iter()
+            .position(|existing| existing.executable.eq_ignore_ascii_case(&exe))
+        {
+            final_app_rules[pos] = rule;
+        } else {
+            final_app_rules.push(rule);
+        }
+    }
+    // chuyển dữ liệu [app_modes] cũ sang [[app_rules]] mà không ghi đè rule mới
+    for (exe, enabled) in parsed_app_modes {
+        if !final_app_rules
+            .iter()
+            .any(|r| r.executable.eq_ignore_ascii_case(&exe))
+        {
+            final_app_rules.push(AppRule {
+                name: derive_app_name(&exe).into_boxed_str(),
+                executable: exe,
+                exe_path: Box::from(""),
+                mode: AppRuleMode::RememberLast,
+                last_enabled: Some(enabled),
+                input_method: None,
+                charset: None,
+                auto_learned: true,
+            });
+        }
+    }
+    if !final_app_rules.is_empty() {
+        trim_app_rules_to_cap(&mut final_app_rules);
+        cfg.app_rules = final_app_rules.into_boxed_slice();
+    }
     cfg
 }
 
@@ -633,6 +1057,8 @@ enum Section {
     Macros,
     Exclusion,
     GameProfile,
+    AppRule,
+    AppModes,
     Other,
 }
 
@@ -816,5 +1242,104 @@ mod tests {
             virtual_key: 0x77,
         };
         assert_eq!(parse_hotkey(&format_hotkey_toml(f8)), f8);
+    }
+
+    #[test]
+    fn smart_switch_app_rules_roundtrip_migration_and_eviction() {
+        let mut cfg = AppConfig {
+            smart_switch: true,
+            smart_switch_fixed_only: false,
+            ..AppConfig::default()
+        };
+        assert!(cfg.record_auto_app_mode("Code.exe", "C:\\VSCode\\Code.exe", false));
+        assert!(!cfg.record_auto_app_mode("code.exe", "", false));
+        assert!(cfg.record_auto_app_mode("chrome.exe", "", true));
+        assert_eq!(cfg.get_app_mode("code.exe"), Some(false));
+        assert_eq!(cfg.get_app_mode("CHROME.EXE"), Some(true));
+
+        cfg.upsert_app_rule(AppRule {
+            name: Box::from("Terminal"),
+            executable: Box::from("WindowsTerminal.exe"),
+            exe_path: Box::from("C:\\Windows\\wt.exe"),
+            mode: AppRuleMode::AlwaysEn,
+            last_enabled: None,
+            input_method: Some(InputMethod::Telex),
+            charset: Some(Charset::Unicode),
+            auto_learned: false,
+        });
+        cfg.upsert_app_rule(AppRule {
+            name: Box::from("Word"),
+            executable: Box::from("WINWORD.EXE"),
+            exe_path: Box::from(""),
+            mode: AppRuleMode::AlwaysVi,
+            last_enabled: None,
+            input_method: Some(InputMethod::Vni),
+            charset: Some(Charset::VniWindows),
+            auto_learned: false,
+        });
+        cfg.upsert_app_rule(AppRule {
+            name: Box::from("Notepad"),
+            executable: Box::from("notepad.exe"),
+            exe_path: Box::from(""),
+            mode: AppRuleMode::Ignore,
+            last_enabled: None,
+            input_method: None,
+            charset: None,
+            auto_learned: false,
+        });
+
+        assert_eq!(cfg.get_app_mode("windowsterminal.exe"), Some(false));
+        assert_eq!(cfg.get_app_mode("winword.exe"), Some(true));
+        assert_eq!(cfg.get_app_mode("notepad.exe"), None);
+
+        let text = serialize_toml(&cfg);
+        assert!(text.contains("smart_switch_fixed_only = false"));
+        assert!(text.contains("[[app_rules]]"));
+        let parsed = parse_toml(&text);
+        assert_eq!(parsed, cfg);
+
+        // kiểm tra di trú từ [app_modes] cũ không ghi đè rule mới đã có
+        let legacy_toml = r#"
+enabled = true
+[[app_rules]]
+name = "VS Code"
+executable = "code.exe"
+mode = "always_en"
+auto_learned = false
+
+[app_modes]
+"code.exe" = true
+"discord.exe" = true
+"#;
+        let migrated = parse_toml(legacy_toml);
+        assert_eq!(migrated.get_app_mode("code.exe"), Some(false));
+        assert_eq!(migrated.get_app_mode("discord.exe"), Some(true));
+
+        // xóa lịch sử tự nhớ phải giữ lại các rule cố định
+        cfg.clear_auto_learned_app_rules();
+        assert_eq!(cfg.get_app_rule("code.exe"), None);
+        assert_eq!(cfg.get_app_rule("chrome.exe"), None);
+        assert!(cfg.get_app_rule("windowsterminal.exe").is_some());
+        assert!(cfg.get_app_rule("notepad.exe").is_some());
+
+        // khi đầy MAX_APP_RULES, ưu tiên đẩy app tự nhớ cũ nhất trước khi đụng rule cố định
+        let mut capped = AppConfig::default();
+        capped.upsert_app_rule(AppRule {
+            name: Box::from("Pinned"),
+            executable: Box::from("pinned.exe"),
+            exe_path: Box::from(""),
+            mode: AppRuleMode::AlwaysVi,
+            last_enabled: None,
+            input_method: None,
+            charset: None,
+            auto_learned: false,
+        });
+        for i in 0..MAX_APP_RULES {
+            assert!(capped.record_auto_app_mode(&format!("app{i}.exe"), "", i % 2 == 0));
+        }
+        assert_eq!(capped.app_rules.len(), MAX_APP_RULES);
+        assert!(capped.get_app_rule("pinned.exe").is_some());
+        assert_eq!(capped.get_app_rule("app0.exe"), None);
+        assert_eq!(capped.get_app_mode("app1.exe"), Some(false));
     }
 }

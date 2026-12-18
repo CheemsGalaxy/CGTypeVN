@@ -36,7 +36,7 @@ const UIA_TEXT_CONTROL_TYPE_ID: i32 = 50020;
 const UIA_PANE_CONTROL_TYPE_ID: i32 = 50033;
 
 const E_NOINTERFACE: HRESULT = 0x8000_4002u32 as i32;
-const DEBOUNCE_MS: u64 = 40;
+const DEBOUNCE_MS: u64 = 15;
 const BYPASS_RECOVERY_POLL_MS: u64 = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,6 +521,11 @@ fn inspect_and_publish(
     let is_omnibox = is_omnibox_element(ctrl_type, &name, &auto_id);
     let ctrl_str = control_type_name(ctrl_type);
 
+    // tránh ghi đè cờ của cửa sổ mới nếu người dùng đã alt-tab trong lúc truy vấn com
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return;
+    }
+
     if let Ok(guard) = policy.read() {
         let (force_bypass, focus_flags) = guard.evaluate_with_path(
             is_password,
@@ -533,15 +538,15 @@ fn inspect_and_publish(
         shared.set_force_bypass(force_bypass);
         shared.set_focus_flags(focus_flags);
 
-        let next_keys = match guard.match_game_profile(&exe_path_lower, &exe_name_lower) {
-            Some(profile) => ActiveGameKeys::from_profile(profile, 0),
-            None => ActiveGameKeys::default(),
-        };
-        let next_focus = (hwnd as usize, next_keys);
-        if last_game_focus.as_ref() != Some(&next_focus) {
-            *last_game_focus = Some(next_focus);
-            shared.update_active_game(next_keys);
-            if notify_hwnd != 0 && game_focus_msg != 0 {
+        if notify_hwnd != 0 && game_focus_msg != 0 {
+            let next_keys = match guard.match_game_profile(&exe_path_lower, &exe_name_lower) {
+                Some(profile) => ActiveGameKeys::from_profile(profile, 0),
+                None => ActiveGameKeys::default(),
+            };
+            let next_focus = (hwnd as usize, next_keys);
+            if last_game_focus.as_ref() != Some(&next_focus) {
+                *last_game_focus = Some(next_focus);
+                shared.update_active_game(next_keys);
                 unsafe {
                     PostMessageW(notify_hwnd as HWND, game_focus_msg, 0, 0);
                 }

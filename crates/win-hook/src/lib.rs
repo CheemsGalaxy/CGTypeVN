@@ -17,9 +17,11 @@ pub use state::{
     SharedState, ToggleHotkey, mark_mouse_buffer_dirty, take_mouse_buffer_dirty,
 };
 pub use uia::{ContextPolicy, FocusRule, UiaMonitorHandle, is_omnibox_element, wildcard_match_ci};
+pub use window::{is_ignored_shell_class, is_ignored_shell_window};
 pub use worker::{
-    HookHandle, LocalHookGuard, MacroExpander, notify_manual_toggle_on_current_thread,
-    reset_current_thread_engine, spawn_hook_thread, sync_game_mode_on_current_thread,
+    ForegroundCallback, HookHandle, LocalHookGuard, MacroExpander,
+    notify_manual_toggle_on_current_thread, reset_current_thread_engine, spawn_hook_thread,
+    sync_game_mode_on_current_thread,
 };
 
 #[cfg(test)]
@@ -45,7 +47,7 @@ mod tests {
         HotkeyTracker, MappedKey, map_vk_to_key, should_bypass_hook, update_hotkey_state,
     };
     use crate::mouse::is_mouse_reset_message;
-    use crate::window::is_browser_autocomplete_class;
+    use crate::window::{is_browser_autocomplete_class, is_ignored_shell_class};
 
     #[test]
     fn shared_state_roundtrip_is_exact() {
@@ -128,6 +130,15 @@ mod tests {
         assert!(is_browser_autocomplete_class("Chrome_WidgetWin_1"));
         assert!(is_browser_autocomplete_class("MozillaWindowClass"));
         assert!(!is_browser_autocomplete_class("Notepad"));
+
+        assert!(is_ignored_shell_class("Shell_TrayWnd"));
+        assert!(is_ignored_shell_class("NotifyIconOverflowWindow"));
+        assert!(is_ignored_shell_class("MultitaskingViewFrame"));
+        assert!(is_ignored_shell_class("Progman"));
+        assert!(is_ignored_shell_class("#32768"));
+        assert!(!is_ignored_shell_class("CabinetWClass"));
+        assert!(!is_ignored_shell_class("Chrome_WidgetWin_1"));
+        assert!(!is_ignored_shell_class("Notepad"));
 
         assert!(is_mouse_reset_message(WM_LBUTTONDOWN));
         assert!(is_mouse_reset_message(WM_RBUTTONDOWN));

@@ -30,6 +30,7 @@ use crate::state::SharedState;
 use crate::window::{current_foreground_window, is_browser_autocomplete_window, win_event_proc};
 
 pub type MacroExpander = fn(&[char], &mut [char; 256]) -> Option<usize>;
+pub type ForegroundCallback = fn(usize);
 
 pub(crate) struct HookContext {
     pub engine: ViEngine,
@@ -38,6 +39,7 @@ pub(crate) struct HookContext {
     pub hotkey_tracker: HotkeyTracker,
     pub hold_bypass_active: bool,
     pub macro_expander: Option<MacroExpander>,
+    pub foreground_cb: Option<ForegroundCallback>,
     pub last_hwnd: HWND,
     pub is_browser_window: bool,
     pub game_chat: GameChatState,
@@ -157,12 +159,14 @@ pub struct LocalHookGuard {
 }
 
 impl LocalHookGuard {
+    #[allow(clippy::too_many_arguments)]
     pub fn install_on_current_thread(
         shared: Arc<SharedState>,
         notify_hwnd: HWND,
         notify_toggle_msg: u32,
         notify_clipboard_msg: u32,
         macro_expander: Option<MacroExpander>,
+        foreground_cb: Option<ForegroundCallback>,
         whitelist: Option<WhitelistMatcher>,
         install_os_hooks: bool,
     ) -> Self {
@@ -191,6 +195,7 @@ impl LocalHookGuard {
                 hotkey_tracker: HotkeyTracker::default(),
                 hold_bypass_active: false,
                 macro_expander,
+                foreground_cb,
                 last_hwnd: initial_hwnd,
                 is_browser_window: initial_browser,
                 game_chat: GameChatState::default(),
@@ -337,6 +342,7 @@ fn run_hook_loop(
             hotkey_tracker: HotkeyTracker::default(),
             hold_bypass_active: false,
             macro_expander: None,
+            foreground_cb: None,
             last_hwnd: initial_hwnd,
             is_browser_window: initial_browser,
             game_chat: GameChatState::default(),

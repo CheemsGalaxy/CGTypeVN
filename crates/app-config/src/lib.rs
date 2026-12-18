@@ -26,8 +26,9 @@ pub use clipboard::{
     toggle_vietnamese_case, transform_cf_html, transform_rtf,
 };
 pub use config_store::{
-    AppConfig, Charset, ExclusionRule, config_mtime, default_config_path, format_hotkey_display,
-    format_hotkey_toml, load_or_default, parse_hotkey, save,
+    AppConfig, AppRule, AppRuleMode, Charset, ExclusionRule, MAX_APP_RULES, config_mtime,
+    default_config_path, derive_app_name, format_hotkey_display, format_hotkey_toml,
+    load_or_default, parse_hotkey, save,
 };
 pub use crash_log::{crash_log_path, install_crash_hook};
 pub use elevation::{is_elevated, relaunch_de_elevated, relaunch_elevated};

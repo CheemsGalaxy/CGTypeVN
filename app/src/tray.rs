@@ -34,6 +34,30 @@ pub const CMD_CLIPBOARD_CONVERT: usize = 1009;
 pub const CMD_CLIPBOARD_CASE: usize = 1010;
 pub const CMD_TOGGLE_ADMIN: usize = 1011;
 pub const CMD_TOGGLE_CLIPBOARD_FALLBACK: usize = 1012;
+pub const CMD_TOGGLE_SMART_SWITCH: usize = 1013;
+
+// giữ bản sao thread-safe bằng usize để luồng nền cập nhật shell_notifyiconw không chặn luồng hook
+#[derive(Clone, Copy)]
+pub struct TraySyncTarget {
+    hwnd: usize,
+    icon_vi: usize,
+    icon_en: usize,
+}
+
+impl TraySyncTarget {
+    pub fn sync_state(self, enabled: bool, input_method: InputMethod) {
+        let hicon = if enabled {
+            self.icon_vi as HICON
+        } else {
+            self.icon_en as HICON
+        };
+        let mut nid = build_nid(self.hwnd as HWND, hicon, enabled, input_method);
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct TrayHandles {
@@ -44,20 +68,20 @@ pub struct TrayHandles {
 }
 
 impl TrayHandles {
+    pub fn sync_target(self) -> TraySyncTarget {
+        TraySyncTarget {
+            hwnd: self.hwnd as usize,
+            icon_vi: self.icon_vi as usize,
+            icon_en: self.icon_en as usize,
+        }
+    }
+
     pub fn add_to_shell(self, cfg: &AppConfig) {
         let mut nid = self.base_nid(cfg);
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = self.callback_msg;
         unsafe {
             Shell_NotifyIconW(NIM_ADD, &nid);
-        }
-    }
-
-    pub fn sync(self, cfg: &AppConfig) {
-        let mut nid = self.base_nid(cfg);
-        nid.uFlags = NIF_ICON | NIF_TIP;
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
 
@@ -73,6 +97,12 @@ impl TrayHandles {
             let charset_menu = CreatePopupMenu();
 
             append_item(menu, CMD_TOGGLE_VI, "Bật gõ Tiếng Việt", cfg.engine.enabled);
+            append_item(
+                menu,
+                CMD_TOGGLE_SMART_SWITCH,
+                "Lưu chế độ gõ theo từng ứng dụng",
+                cfg.smart_switch,
+            );
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
             if !method_menu.is_null() {
@@ -160,18 +190,33 @@ impl TrayHandles {
     }
 
     fn base_nid(self, cfg: &AppConfig) -> NOTIFYICONDATAW {
-        let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
-        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = self.hwnd;
-        nid.uID = TRAY_UID;
-        nid.hIcon = if cfg.engine.enabled {
+        let hicon = if cfg.engine.enabled {
             self.icon_vi
         } else {
             self.icon_en
         };
-        write_tooltip(&mut nid.szTip, cfg);
-        nid
+        build_nid(
+            self.hwnd,
+            hicon,
+            cfg.engine.enabled,
+            cfg.engine.input_method,
+        )
     }
+}
+
+fn build_nid(
+    hwnd: HWND,
+    hicon: HICON,
+    enabled: bool,
+    input_method: InputMethod,
+) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_UID;
+    nid.hIcon = hicon;
+    write_tooltip(&mut nid.szTip, enabled, input_method);
+    nid
 }
 
 pub struct Win32Tray {
@@ -238,11 +283,11 @@ unsafe fn append_submenu(
     }
 }
 
-fn write_tooltip(buf: &mut [u16; 128], cfg: &AppConfig) {
-    let text = if !cfg.engine.enabled {
+fn write_tooltip(buf: &mut [u16; 128], enabled: bool, input_method: InputMethod) {
+    let text = if !enabled {
         "CGTypeVN - Tiếng Anh (E)"
     } else {
-        match cfg.engine.input_method {
+        match input_method {
             InputMethod::Telex => "CGTypeVN - Tiếng Việt (Telex)",
             InputMethod::Vni => "CGTypeVN - Tiếng Việt (VNI)",
         }
