@@ -573,3 +573,25 @@ fn backspace_recovers_from_raw_mode_medial_and_word_break() {
     wb3.feed(KeyEvent::Char('s'));
     assert_eq!(wb3.text(), "á");
 }
+
+#[test]
+fn double_u_supports_late_horn_and_tone_in_telex_and_vni() {
+    assert_eq!(type_telex("cuuws"), "cứu");
+    assert_eq!(type_telex("cuusw"), "cứu");
+    assert_eq!(type_telex("luuw"), "lưu");
+    assert_eq!(type_telex("huuwx"), "hữu");
+    assert_eq!(type_telex("cuuwj"), "cựu");
+    assert_eq!(type_telex("buuw"), "bưu");
+    assert_eq!(type_telex("uuw"), "ưu");
+    assert_eq!(type_telex("cuuww"), "cuuw");
+
+    assert_eq!(type_vni("cuu71"), "cứu");
+    assert_eq!(type_vni("luu7"), "lưu");
+
+    let mut sim = ScreenSim::new(EngineConfig::default());
+    sim.type_str("cuuk");
+    assert_eq!(sim.text(), "cuuk");
+    sim.feed(KeyEvent::Backspace);
+    sim.type_str("ws");
+    assert_eq!(sim.text(), "cứu");
+}

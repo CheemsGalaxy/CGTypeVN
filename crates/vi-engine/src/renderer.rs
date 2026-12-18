@@ -641,6 +641,7 @@ fn map_two_plain_or_diphthong(
         (BaseVowel::Oo, BaseVowel::I) => Some((Nucleus::Oo, Some(FinalConsonant::I))),
         (BaseVowel::Ow, BaseVowel::I) => Some((Nucleus::Ow, Some(FinalConsonant::I))),
         (BaseVowel::U, BaseVowel::I) => Some((Nucleus::U, Some(FinalConsonant::I))),
+        (BaseVowel::U, BaseVowel::U) => Some((Nucleus::U, Some(FinalConsonant::U))),
         (BaseVowel::Uw, BaseVowel::I) => Some((Nucleus::Uw, Some(FinalConsonant::I))),
         (BaseVowel::Uw, BaseVowel::U) => Some((Nucleus::Uw, Some(FinalConsonant::U))),
         (BaseVowel::I, BaseVowel::U) => Some((Nucleus::I, Some(FinalConsonant::U))),

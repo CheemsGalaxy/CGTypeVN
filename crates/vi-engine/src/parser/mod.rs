@@ -613,6 +613,12 @@ fn append_vowel(
             syllable.case.final_consonant[0] = upper;
             true
         }
+        (Medial::None, Nucleus::U, 'u') => {
+            // cho phép gõ uu trước rồi thêm w/7 ở cuối để tạo ưu (cứu, lưu, hữu, cựu)
+            syllable.final_consonant = FinalConsonant::U;
+            syllable.case.final_consonant[0] = upper;
+            true
+        }
         (Medial::None, Nucleus::Uw, 'a') => {
             syllable.nucleus = Nucleus::UaHorn;
             syllable.case.nucleus[1] = upper;
